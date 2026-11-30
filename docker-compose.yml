@@ -8,6 +8,7 @@ services:
       - PORT=3000
       - HOST=0.0.0.0
       - NODE_ENV=production
+      - JWT_SECRET=${JWT_SECRET:-jp-flashcards-dev-secret-cambia-en-produccion}
       # Configuración llama.cpp (prioridad sobre Ollama si está configurado)
       - LLAMACPP_HOST=${LLAMACPP_HOST:-}
       - LLAMACPP_MODEL=${LLAMACPP_MODEL:-gemma4:12b}
@@ -27,6 +28,8 @@ services:
     volumes:
       - jp-data:/app/data
       - ./html:/app/html
+    ports:
+      - "3000:3000"
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://127.0.0.1:3000/health || exit 1"]
       interval: 10s
@@ -41,6 +44,8 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    ports:
+      - "80:80"
 
 volumes:
   jp-data:
