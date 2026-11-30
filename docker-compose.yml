@@ -28,8 +28,6 @@ services:
     volumes:
       - jp-data:/app/data
       - ./html:/app/html
-    ports:
-      - "3000:3000"
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://127.0.0.1:3000/health || exit 1"]
       interval: 10s
@@ -44,8 +42,6 @@ services:
     depends_on:
       backend:
         condition: service_healthy
-    ports:
-      - "80:80"
 
 volumes:
   jp-data:
