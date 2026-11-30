@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   AppShell,
   Button,
@@ -30,6 +30,9 @@ import {
   IconLanguage,
   IconTrophy,
   IconVolume,
+  IconBrush,
+  IconEraser,
+  IconArrowBackUp,
 } from '@tabler/icons-react'
 import { Link } from 'react-router-dom'
 import { api } from '../lib/api'
@@ -78,6 +81,16 @@ export default function Quiz() {
   const [showRomajiResult, setShowRomajiResult] = useState(false)
   const [isRomajiCorrect, setIsRomajiCorrect] = useState(false)
 
+  // Quiz de dibujar kanji (validación por visión IA)
+  const [drawAvailable, setDrawAvailable] = useState(false)
+  const [drawWord, setDrawWord] = useState<{ id: number; romaji: string; translation: string } | null>(null)
+  const [drawChecking, setDrawChecking] = useState(false)
+  const [drawResult, setDrawResult] = useState<{ isCorrect: boolean; feedback: string; kanji: string } | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const isDrawingRef = useRef(false)
+  const strokesRef = useRef<Array<Array<{ x: number; y: number }>>>([])
+  const [strokeCount, setStrokeCount] = useState(0)
+
   // TTS setup
   const pickVoices = () => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return
@@ -109,6 +122,142 @@ export default function Quiz() {
     
     window.speechSynthesis.speak(u)
   }
+
+  // ===== Quiz de dibujar kanji =====
+
+  const clearCanvas = () => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    strokesRef.current = []
+    setStrokeCount(0)
+  }
+
+  const redrawCanvas = () => {
+    const canvas = canvasRef.current
+    const ctx = canvas?.getContext('2d')
+    if (!canvas || !ctx) return
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    ctx.strokeStyle = '#111111'
+    ctx.lineWidth = 6
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    for (const stroke of strokesRef.current) {
+      if (stroke.length === 0) continue
+      ctx.beginPath()
+      ctx.moveTo(stroke[0].x, stroke[0].y)
+      for (const p of stroke.slice(1)) ctx.lineTo(p.x, p.y)
+      ctx.stroke()
+    }
+  }
+
+  const canvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current!
+    const rect = canvas.getBoundingClientRect()
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((e.clientY - rect.top) / rect.height) * canvas.height,
+    }
+  }
+
+  const startDraw = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (drawChecking || drawResult) return
+    e.currentTarget.setPointerCapture(e.pointerId)
+    isDrawingRef.current = true
+    strokesRef.current.push([canvasPoint(e)])
+  }
+
+  const moveDraw = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isDrawingRef.current) return
+    const stroke = strokesRef.current[strokesRef.current.length - 1]
+    if (!stroke) return
+    stroke.push(canvasPoint(e))
+    const ctx = canvasRef.current?.getContext('2d')
+    if (!ctx) return
+    ctx.strokeStyle = '#111111'
+    ctx.lineWidth = 6
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    const prev = stroke[stroke.length - 2]
+    const curr = stroke[stroke.length - 1]
+    ctx.beginPath()
+    ctx.moveTo(prev.x, prev.y)
+    ctx.lineTo(curr.x, curr.y)
+    ctx.stroke()
+  }
+
+  const endDraw = () => {
+    if (isDrawingRef.current) setStrokeCount(strokesRef.current.length)
+    isDrawingRef.current = false
+  }
+
+  const undoStroke = () => {
+    if (drawChecking || drawResult) return
+    strokesRef.current.pop()
+    redrawCanvas()
+    setStrokeCount(strokesRef.current.length)
+  }
+
+  const loadDrawWord = async () => {
+    try {
+      const { data } = await api.get('/api/quiz/draw')
+      setDrawWord(data)
+      setDrawResult(null)
+      clearCanvas()
+    } catch {
+      setDrawWord(null)
+    }
+  }
+
+  const submitDrawing = async () => {
+    const canvas = canvasRef.current
+    if (!canvas || !drawWord || drawChecking) return
+    setDrawChecking(true)
+    setDrawResult(null)
+    try {
+      // Componer sobre blanco: el canvas es transparente y la IA podría ver el fondo como negro
+      const temp = document.createElement('canvas')
+      temp.width = canvas.width
+      temp.height = canvas.height
+      const tctx = temp.getContext('2d')!
+      tctx.fillStyle = '#ffffff'
+      tctx.fillRect(0, 0, temp.width, temp.height)
+      tctx.drawImage(canvas, 0, 0)
+      const { data } = await api.post('/api/quiz/draw-check', {
+        wordId: drawWord.id,
+        image: temp.toDataURL('image/png'),
+      })
+      setDrawResult({ isCorrect: !!data.isCorrect, feedback: data.feedback || '', kanji: data.kanji || '' })
+      setTotalAnswered((t) => t + 1)
+      if (data.isCorrect) {
+        setScore((s) => s + 1)
+        setStreak((s) => s + 1)
+      } else {
+        setStreak(0)
+      }
+    } catch (err: any) {
+      notifications.show({
+        color: 'red',
+        title: 'Error al validar',
+        message: err?.response?.data?.error || 'No se pudo validar el dibujo',
+      })
+    } finally {
+      setDrawChecking(false)
+    }
+  }
+
+  useEffect(() => {
+    api.get('/api/quiz/draw/status')
+      .then(({ data }) => {
+        setDrawAvailable(!!data.available)
+        if (data.available) loadDrawWord()
+      })
+      .catch(() => setDrawAvailable(false))
+  }, [])
 
   // Cargar quiz de emparejamiento
   const loadMatchingQuiz = async () => {
@@ -359,6 +508,11 @@ export default function Quiz() {
               <Tabs.Tab value="romaji" leftSection={<IconWriting size={14} />}>
                 Romaji
               </Tabs.Tab>
+              {drawAvailable && (
+                <Tabs.Tab value="draw" leftSection={<IconBrush size={14} />}>
+                  Dibuja
+                </Tabs.Tab>
+              )}
             </Tabs.List>
 
             {/* Quiz de Emparejamiento */}
@@ -633,6 +787,92 @@ export default function Quiz() {
                 </Stack>
               </Card>
             </Tabs.Panel>
+            {/* Quiz de Dibujar Kanji (visión IA) */}
+            {drawAvailable && (
+              <Tabs.Panel value="draw" pt="md">
+                <Card withBorder p="lg">
+                  <Stack>
+                    <Alert icon={<IconBrush />} title="Escribe el kanji a mano" color="teal">
+                      Dibuja con el ratón o el dedo el kanji/palabra japonesa correspondiente
+                    </Alert>
+
+                    {drawWord && (
+                      <Center>
+                        <Paper p="md" withBorder>
+                          <Stack align="center">
+                            <Text size="xl" fw={700}>{drawWord.romaji || '—'}</Text>
+                            <Text size="md" c="dimmed">{drawWord.translation}</Text>
+                          </Stack>
+                        </Paper>
+                      </Center>
+                    )}
+
+                    <Center>
+                      <canvas
+                        ref={canvasRef}
+                        width={300}
+                        height={300}
+                        style={{
+                          border: '2px solid var(--mantine-color-gray-4)',
+                          borderRadius: 8,
+                          touchAction: 'none',
+                          cursor: drawResult ? 'default' : 'crosshair',
+                          maxWidth: '100%',
+                          background: '#ffffff',
+                        }}
+                        onPointerDown={startDraw}
+                        onPointerMove={moveDraw}
+                        onPointerUp={endDraw}
+                        onPointerLeave={endDraw}
+                      />
+                    </Center>
+
+                    {!drawResult ? (
+                      <Group justify="center">
+                        <Button
+                          leftSection={<IconArrowBackUp size={16} />}
+                          variant="light"
+                          onClick={undoStroke}
+                          disabled={drawChecking || strokeCount === 0}
+                        >
+                          Deshacer
+                        </Button>
+                        <Button
+                          leftSection={<IconEraser size={16} />}
+                          variant="light"
+                          color="red"
+                          onClick={clearCanvas}
+                          disabled={drawChecking}
+                        >
+                          Limpiar
+                        </Button>
+                        <Button
+                          onClick={submitDrawing}
+                          loading={drawChecking}
+                          disabled={strokeCount === 0}
+                        >
+                          Verificar
+                        </Button>
+                      </Group>
+                    ) : (
+                      <Stack align="center">
+                        <Badge size="xl" color={drawResult.isCorrect ? 'green' : 'red'}>
+                          {drawResult.isCorrect ? '¡Correcto!' : `Incorrecto - Era: ${drawResult.kanji}`}
+                        </Badge>
+                        {drawResult.feedback && (
+                          <Text size="sm" c="dimmed" ta="center" maw={420}>
+                            {drawResult.feedback}
+                          </Text>
+                        )}
+                        <Button leftSection={<IconRefresh size={16} />} onClick={loadDrawWord}>
+                          Siguiente palabra
+                        </Button>
+                      </Stack>
+                    )}
+                  </Stack>
+                </Card>
+              </Tabs.Panel>
+            )}
           </Tabs>
         </Container>
       </AppShell.Main>
