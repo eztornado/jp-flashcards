@@ -1,7 +1,7 @@
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 const SALT_ROUNDS = 10;
-const JWT_EXPIRATION = '24h';
+const JWT_EXPIRATION = '7d';
 // Leemos el secreto de forma perezosa (en cada uso) para no depender del orden
 // de evaluación de módulos ESM: dotenv se carga en src/env.ts, que se importa
 // como primer módulo de index.ts.

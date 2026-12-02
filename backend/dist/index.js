@@ -13,6 +13,9 @@ import axios from "axios";
 import dotenv from "dotenv";
 import { authMiddleware, requireRole } from "./auth/middleware.js";
 import { createAuthRoutes } from "./auth/routes.js";
+import { ensureProgressSchema, createProgressRoutes } from "./progress.js";
+import { createLevelsRoutes } from "./levels.js";
+import { toRomaji } from "./lesson-content.js";
 import { sendTablePdf } from "./exports/pdf.js";
 import { sendAnkiDeck } from "./exports/anki.js";
 import { sendLessonPdf } from "./exports/lesson-pdf.js";
@@ -105,9 +108,13 @@ db.exec(`
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username
 ON users(username);
 `);
+// Progreso por usuario (SRS, estadísticas y lecciones).
+ensureProgressSchema(db);
 // Configuración de zAI GLM
 const ZAI_API_KEY = process.env.ZAI_API_KEY || "";
 const ZAI_MODEL = process.env.ZAI_MODEL || "glm-4-flash";
+// Modelo con visión (GLM-4V) para validar dibujos a mano alzada del quiz.
+const ZAI_VISION_MODEL = process.env.ZAI_VISION_MODEL || "glm-4v-flash";
 const ZAI_BASE_URL = "https://open.bigmodel.cn/api/paas/v4";
 // Configuración de Ollama Local
 const OLLAMA_HOST = process.env.OLLAMA_HOST || "";
@@ -551,6 +558,10 @@ app.get("/health", (req, res) => {
 });
 // Auth routes
 app.use("/api/auth", createAuthRoutes(db));
+// Progreso, SRS y práctica personalizada
+app.use("/api", createProgressRoutes(db));
+// Menú de niveles, gramática y ejercicios generados desde las lecciones
+app.use("/api", createLevelsRoutes(db, LESSONS_PATH));
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 20 * 1024 * 1024 }, // 20 MB
@@ -580,10 +591,14 @@ const KanjiUpdate = z.object({
 });
 // Helpers
 function rowToWord(row) {
+    const rawRomaji = row.romaji ?? "";
+    const reading = /[\u3040-\u30ff]/.test(rawRomaji) ? rawRomaji : "";
     return {
         id: row.id,
         kanji: row.kanji,
-        romaji: row.romaji ?? "",
+        romaji: rawRomaji,
+        reading,
+        romajiLatin: reading ? toRomaji(reading) : toRomaji(rawRomaji),
         translation: row.translation,
     };
 }
@@ -593,6 +608,7 @@ function rowToKanji(row) {
         kanji: row.kanji,
         onyomi: row.onyomi ?? "",
         kunyomi: row.kunyomi ?? "",
+        romaji: toRomaji(row.kunyomi || row.onyomi || ""),
         translation: row.translation,
     };
 }
@@ -1005,6 +1021,103 @@ app.get("/api/quiz/stats", (req, res) => {
         totalWords: total.count,
         validWords: filtered.count,
     });
+});
+// ============ QUIZ: DIBUJAR KANJI (validación por visión IA, GLM-4V) ============
+// Máxima longitud de kanji jugable: dibujar palabras más largas a mano es inviable.
+const DRAW_MAX_KANJI_LEN = 4;
+// GET /api/quiz/draw - palabra aleatoria para el quiz de dibujo (sin revelar el kanji)
+app.get("/api/quiz/draw", (req, res) => {
+    const word = db
+        .prepare(`
+    SELECT * FROM words
+    WHERE LENGTH(kanji) <= ?
+    AND LENGTH(kanji) >= 1
+    AND (romaji != '' OR translation != '')
+    ORDER BY RANDOM()
+    LIMIT 1
+  `)
+        .get(DRAW_MAX_KANJI_LEN);
+    if (!word) {
+        return res.status(404).json({ error: "No suitable words found" });
+    }
+    // IMPORTANTE: no devolvemos kanji; el cliente no debe ver la respuesta.
+    res.json({ id: word.id, romaji: word.romaji ?? "", translation: word.translation });
+});
+// GET /api/quiz/draw/status - ¿hay modelo de visión configurado?
+app.get("/api/quiz/draw/status", (req, res) => {
+    res.json({ available: !!ZAI_API_KEY, model: ZAI_API_KEY ? ZAI_VISION_MODEL : null });
+});
+// POST /api/quiz/draw-check - valida un dibujo (PNG base64) contra el kanji objetivo
+const DrawCheckBody = z.object({
+    wordId: z.number().int().positive(),
+    image: z.string().min(100), // data URL del canvas: "data:image/png;base64,..."
+});
+app.post("/api/quiz/draw-check", async (req, res) => {
+    if (!ZAI_API_KEY) {
+        return res.status(503).json({ error: "La validación por visión IA no está configurada (falta ZAI_API_KEY)" });
+    }
+    const parsed = DrawCheckBody.safeParse(req.body);
+    if (!parsed.success) {
+        return res.status(400).json({ error: parsed.error.flatten() });
+    }
+    const { wordId, image } = parsed.data;
+    if (!/^data:image\/(png|jpeg);base64,/.test(image)) {
+        return res.status(400).json({ error: "La imagen debe ser un data URL PNG/JPEG en base64" });
+    }
+    const row = db.prepare("SELECT * FROM words WHERE id = ?").get(wordId);
+    if (!row) {
+        return res.status(404).json({ error: "Word not found" });
+    }
+    const word = rowToWord(row);
+    const prompt = "Eres un profesor de japonés corrigiendo el ejercicio de escribir un kanji/palabra a mano alzada. " +
+        `El estudiante tenía que escribir con el dedo o ratón la palabra japonesa «${word.kanji}" ` +
+        `(lectura: ${word.romaji || "desconocida"}; significado: ${word.translation}). ` +
+        "Recibirás la imagen de su dibujo. Compara carácter a carácter con el objetivo. " +
+        "Acepta trazos imperfectos: lo importante es que la forma sea reconocible como el carácter correcto. " +
+        "Si el dibujo está claramente incompleto, vacío o es otro carácter, marca incorrecto.\n\n" +
+        "Responde ÚNICAMENTE con un objeto JSON válido, sin markdown ni explicaciones, con esta forma exacta: " +
+        '{"correct": true|false, "feedback": "..."}. ' +
+        "En feedback (1-2 frases, en español) explica qué está bien o qué debería corregir el estudiante " +
+        "(trazos, proporciones, orden visual, carácter equivocado).";
+    try {
+        const response = await axios.post(`${ZAI_BASE_URL}/chat/completions`, {
+            model: ZAI_VISION_MODEL,
+            messages: [
+                {
+                    role: "user",
+                    content: [
+                        { type: "image_url", image_url: { url: image } },
+                        { type: "text", text: prompt },
+                    ],
+                },
+            ],
+            temperature: 0.1,
+            max_tokens: 300,
+            stream: false,
+        }, {
+            headers: {
+                Authorization: `Bearer ${ZAI_API_KEY}`,
+                "Content-Type": "application/json",
+            },
+            timeout: 60000,
+            maxBodyLength: Infinity,
+        });
+        const reply = response.data?.choices?.[0]?.message?.content || "";
+        const verdict = extractJson(String(reply));
+        res.json({
+            isCorrect: !!verdict.correct,
+            feedback: typeof verdict.feedback === "string" ? verdict.feedback : "",
+            kanji: word.kanji, // solo tras responder, para el feedback en pantalla
+            romaji: word.romaji ?? "",
+        });
+    }
+    catch (err) {
+        console.error("[Draw Check] Error:", err?.response?.data || err?.message);
+        const detail = describeHttpError(err);
+        return res.status(502).json({
+            error: `No se pudo validar el dibujo con el modelo de visión (${detail})`,
+        });
+    }
 });
 // POST /api/import (multipart/form-data)  field: file (xlsx)
 app.post("/api/import", upload.single("file"), requireRole('ADMIN'), (req, res) => {
