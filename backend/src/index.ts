@@ -13,6 +13,9 @@ import axios from "axios";
 import dotenv from "dotenv";
 import { authMiddleware, requireRole } from "./auth/middleware.js";
 import { createAuthRoutes } from "./auth/routes.js";
+import { ensureProgressSchema, createProgressRoutes } from "./progress.js";
+import { createLevelsRoutes } from "./levels.js";
+import { toRomaji } from "./lesson-content.js";
 import { sendTablePdf } from "./exports/pdf.js";
 import { sendAnkiDeck } from "./exports/anki.js";
 import { sendLessonPdf } from "./exports/lesson-pdf.js";
@@ -128,6 +131,9 @@ db.exec(`
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username
 ON users(username);
 `);
+
+// Progreso por usuario (SRS, estadísticas y lecciones).
+ensureProgressSchema(db);
 
 // Configuración de zAI GLM
 const ZAI_API_KEY = process.env.ZAI_API_KEY || "";
@@ -661,6 +667,12 @@ app.get("/health", (req, res) => {
 // Auth routes
 app.use("/api/auth", createAuthRoutes(db));
 
+// Progreso, SRS y práctica personalizada
+app.use("/api", createProgressRoutes(db));
+
+// Menú de niveles, gramática y ejercicios generados desde las lecciones
+app.use("/api", createLevelsRoutes(db, LESSONS_PATH));
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 20 * 1024 * 1024 }, // 20 MB
@@ -693,10 +705,14 @@ const KanjiUpdate = z.object({
 
 // Helpers
 function rowToWord(row: any) {
+  const rawRomaji = row.romaji ?? "";
+  const reading = /[\u3040-\u30ff]/.test(rawRomaji) ? rawRomaji : "";
   return {
     id: row.id,
     kanji: row.kanji,
-    romaji: row.romaji ?? "",
+    romaji: rawRomaji,
+    reading,
+    romajiLatin: reading ? toRomaji(reading) : toRomaji(rawRomaji),
     translation: row.translation,
   };
 }
@@ -707,6 +723,7 @@ function rowToKanji(row: any) {
     kanji: row.kanji,
     onyomi: row.onyomi ?? "",
     kunyomi: row.kunyomi ?? "",
+    romaji: toRomaji(row.kunyomi || row.onyomi || ""),
     translation: row.translation,
   };
 }

@@ -1,5 +1,5 @@
 import { verifyToken } from './utils.js';
-const PUBLIC_ROUTES = ['/health', '/api/auth/login'];
+const PUBLIC_ROUTES = ['/health', '/api/auth/login', '/api/auth/register'];
 export function authMiddleware(req, res, next) {
     // Skip auth for public routes
     if (PUBLIC_ROUTES.includes(req.path)) {

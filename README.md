@@ -1,7 +1,7 @@
 # JP Flashcards
 
 App de tarjetas para estudiar japonés (Kanji, Romaji y traducción en español).
-Incluye **frontend** (React + Mantine) y **backend** (Express + SQLite), sin usuarios.
+Incluye **frontend** (React + Mantine) y **backend** (Express + SQLite), con cuentas de usuario y progreso de estudio.
 
 Proyecto ejemplo producción: https://jpflags.tornadocore.es/
 
@@ -14,6 +14,7 @@ Proyecto ejemplo producción: https://jpflags.tornadocore.es/
 - 🗄️ **Base de datos SQLite**: Ligera y sin dependencias
 - 🐳 **Docker**: Despliegue fácil con Docker Compose
 - 🔄 **Coolify**: Optimizado para despliegue en Coolify
+- 📱 **App móvil Vocabulario Japonés**: niveles, gramática tipo Duolingo, repaso espaciado y escritura de kanji con reconocimiento local ([documentación](docs/VOCABULARIO-JAPONES.md)).
 
 ## Contenido
 - **backend** → API REST (Express + TypeScript + better-sqlite3).

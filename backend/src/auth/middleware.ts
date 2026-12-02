@@ -9,7 +9,7 @@ declare global {
   }
 }
 
-const PUBLIC_ROUTES = ['/health', '/api/auth/login'];
+const PUBLIC_ROUTES = ['/health', '/api/auth/login', '/api/auth/register'];
 
 export function authMiddleware(req: Request, res: Response, next: NextFunction) {
   // Skip auth for public routes
