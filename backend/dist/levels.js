@@ -47,7 +47,7 @@ function collectLessons(lessonsPath) {
 }
 function buildWordIndex(db) {
     const rows = db
-        .prepare("SELECT id, kanji, romaji, translation FROM words")
+        .prepare("SELECT id, kanji, romaji, translation, reading, romaji_latin FROM words")
         .all();
     const byKana = new Map();
     const byTranslation = new Map();
@@ -82,13 +82,16 @@ function matchWord(index, japanese, translation) {
     return byTr?.[0];
 }
 function wordDto(row) {
-    const reading = /[\u3040-\u30ff]/.test(row.romaji ?? "") ? row.romaji ?? "" : "";
+    const storedReading = (row.reading ?? "").trim();
+    const reading = storedReading ||
+        (/[\u3040-\u30ff]/.test(row.romaji ?? "") ? row.romaji ?? "" : "");
+    const storedLatin = (row.romaji_latin ?? "").trim();
     return {
         id: row.id,
         type: "word",
         japanese: row.kanji,
         reading,
-        romaji: reading ? toRomaji(reading) : toRomaji(row.romaji ?? ""),
+        romaji: storedLatin || (reading ? toRomaji(reading) : toRomaji(row.romaji ?? "")),
         translation: row.translation,
     };
 }

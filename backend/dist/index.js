@@ -606,13 +606,15 @@ const KanjiUpdate = z.object({
 // Helpers
 function rowToWord(row) {
     const rawRomaji = row.romaji ?? "";
-    const reading = /[\u3040-\u30ff]/.test(rawRomaji) ? rawRomaji : "";
+    const storedReading = typeof row.reading === "string" ? row.reading.trim() : "";
+    const reading = storedReading || (/[\u3040-\u30ff]/.test(rawRomaji) ? rawRomaji : "");
+    const storedLatin = typeof row.romaji_latin === "string" ? row.romaji_latin.trim() : "";
     return {
         id: row.id,
         kanji: row.kanji,
         romaji: rawRomaji,
         reading,
-        romajiLatin: reading ? toRomaji(reading) : toRomaji(rawRomaji),
+        romajiLatin: storedLatin || (reading ? toRomaji(reading) : toRomaji(rawRomaji)),
         translation: row.translation,
     };
 }

@@ -24,6 +24,8 @@ interface WordRow {
   kanji: string;
   romaji: string | null;
   translation: string;
+  reading?: string | null;
+  romaji_latin?: string | null;
 }
 
 interface WordIndex {
@@ -87,7 +89,7 @@ function collectLessons(lessonsPath: string): LessonMeta[] {
 
 function buildWordIndex(db: Database.Database): WordIndex {
   const rows = db
-    .prepare("SELECT id, kanji, romaji, translation FROM words")
+    .prepare("SELECT id, kanji, romaji, translation, reading, romaji_latin FROM words")
     .all() as WordRow[];
   const byKana = new Map<string, WordRow[]>();
   const byTranslation = new Map<string, WordRow[]>();
@@ -122,13 +124,17 @@ function matchWord(index: WordIndex, japanese: string, translation: string): Wor
 }
 
 function wordDto(row: WordRow) {
-  const reading = /[\u3040-\u30ff]/.test(row.romaji ?? "") ? row.romaji ?? "" : "";
+  const storedReading = (row.reading ?? "").trim();
+  const reading =
+    storedReading ||
+    (/[\u3040-\u30ff]/.test(row.romaji ?? "") ? row.romaji ?? "" : "");
+  const storedLatin = (row.romaji_latin ?? "").trim();
   return {
     id: row.id,
     type: "word" as const,
     japanese: row.kanji,
     reading,
-    romaji: reading ? toRomaji(reading) : toRomaji(row.romaji ?? ""),
+    romaji: storedLatin || (reading ? toRomaji(reading) : toRomaji(row.romaji ?? "")),
     translation: row.translation,
   };
 }

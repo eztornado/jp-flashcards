@@ -107,13 +107,15 @@ function todayKey(now = new Date()) {
 }
 function rowToPracticeItem(type, row) {
     if (type === "word") {
-        const reading = isKana(row.romaji ?? "") ? row.romaji : "";
+        const storedReading = typeof row.reading === "string" ? row.reading.trim() : "";
+        const reading = storedReading || (isKana(row.romaji ?? "") ? row.romaji : "");
+        const storedLatin = typeof row.romaji_latin === "string" ? row.romaji_latin.trim() : "";
         return {
             id: Number(row.id),
             type,
             japanese: row.kanji,
             reading,
-            romaji: reading ? toRomaji(reading) : toRomaji(row.romaji ?? ""),
+            romaji: storedLatin || (reading ? toRomaji(reading) : toRomaji(row.romaji ?? "")),
             translation: row.translation,
         };
     }
