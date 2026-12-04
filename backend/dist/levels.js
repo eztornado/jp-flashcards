@@ -64,6 +64,8 @@ function buildWordIndex(db) {
         push(byKana, normalizeKana(row.kanji), row);
         if (row.romaji)
             push(byKana, normalizeKana(row.romaji), row);
+        if (row.reading)
+            push(byKana, normalizeKana(row.reading), row);
         push(byTranslation, normalizeTranslation(row.translation), row);
     }
     return { byKana, byTranslation };
