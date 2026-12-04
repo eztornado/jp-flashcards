@@ -8,6 +8,7 @@ import { MantineProvider } from '@mantine/core'
 import { Notifications } from '@mantine/notifications'
 import { createBrowserRouter, RouterProvider } from 'react-router-dom'
 import { AuthProvider } from './contexts/AuthContext'
+import { SubscriptionProvider } from './contexts/SubscriptionContext'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { ColorSchemeToggle } from './components/ColorSchemeToggle'
 import './styles.css'
@@ -18,6 +19,7 @@ import Quiz from './pages/Quiz'
 import Login from './pages/Login'
 import Lessons from './pages/Lessons'
 import LessonDetail from './pages/LessonDetail'
+import SubscriptionPage from './pages/Subscription'
 
 const router = createBrowserRouter([
   { path: '/login', element: <Login /> },
@@ -69,16 +71,26 @@ const router = createBrowserRouter([
       </ProtectedRoute>
     ),
   },
+  {
+    path: '/suscripcion',
+    element: (
+      <ProtectedRoute allowUnsubscribed>
+        <SubscriptionPage />
+      </ProtectedRoute>
+    ),
+  },
 ]);
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <AuthProvider>
-      <MantineProvider defaultColorScheme="light">
-        <Notifications position="top-right" />
-        <RouterProvider router={router} />
-        <ColorSchemeToggle />
-      </MantineProvider>
+      <SubscriptionProvider>
+        <MantineProvider defaultColorScheme="light">
+          <Notifications position="top-right" />
+          <RouterProvider router={router} />
+          <ColorSchemeToggle />
+        </MantineProvider>
+      </SubscriptionProvider>
     </AuthProvider>
   </React.StrictMode>
 );

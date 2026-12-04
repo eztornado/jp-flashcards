@@ -42,6 +42,12 @@ api.interceptors.response.use(
         window.location.href = "/login";
       }
     }
+    if (
+      error.response?.status === 402 &&
+      window.location.pathname !== "/suscripcion"
+    ) {
+      window.location.href = "/suscripcion";
+    }
     return Promise.reject(error);
   }
 );

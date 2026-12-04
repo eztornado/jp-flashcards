@@ -9,7 +9,13 @@ declare global {
   }
 }
 
-const PUBLIC_ROUTES = ['/health', '/api/auth/login', '/api/auth/register'];
+const PUBLIC_ROUTES = [
+  '/health',
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/webhooks/stripe',
+  '/api/subscription/google/rtdn',
+];
 
 export function authMiddleware(req: Request, res: Response, next: NextFunction) {
   // Skip auth for public routes

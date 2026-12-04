@@ -15,6 +15,11 @@ import { authMiddleware, requireRole } from "./auth/middleware.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { ensureProgressSchema, createProgressRoutes } from "./progress.js";
 import { createLevelsRoutes } from "./levels.js";
+import {
+  createSubscriptionRoutes,
+  ensureSubscriptionSchema,
+  requireEntitlement,
+} from "./subscriptions.js";
 import { toRomaji } from "./lesson-content.js";
 import { sendTablePdf } from "./exports/pdf.js";
 import { sendAnkiDeck } from "./exports/anki.js";
@@ -134,6 +139,9 @@ ON users(username);
 
 // Progreso por usuario (SRS, estadísticas y lecciones).
 ensureProgressSchema(db);
+
+// Suscripciones, prueba legacy y control de acceso.
+ensureSubscriptionSchema(db);
 
 // Configuración de zAI GLM
 const ZAI_API_KEY = process.env.ZAI_API_KEY || "";
@@ -654,7 +662,15 @@ const app = express();
 app.use(cors());
 // El HTML de las lecciones viaja en JSON al guardar/editar; el límite por
 // defecto de Express (100 kb) provoca 413 con lecciones largas.
-app.use(express.json({ limit: "20mb" }));
+app.use(
+  express.json({
+    limit: "20mb",
+    verify: (req, _res, buf) => {
+      // Stripe firma el cuerpo crudo; lo conservamos para el webhook.
+      (req as any).rawBody = Buffer.from(buf);
+    },
+  }),
+);
 
 // Auth middleware (must be after express.json and before routes)
 app.use(authMiddleware);
@@ -666,6 +682,13 @@ app.get("/health", (req, res) => {
 
 // Auth routes
 app.use("/api/auth", createAuthRoutes(db));
+
+// Estado de suscripción, verificación de Google Play, Stripe y webhooks.
+app.use("/api", createSubscriptionRoutes(db));
+
+// A partir de aquí todo el contenido requiere suscripción o prueba activa
+// (los admins pasan siempre). Con SUBSCRIPTIONS_ENFORCED=false no bloquea nada.
+app.use("/api", requireEntitlement(db));
 
 // Progreso, SRS y práctica personalizada
 app.use("/api", createProgressRoutes(db));

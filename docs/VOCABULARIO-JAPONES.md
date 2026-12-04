@@ -235,3 +235,96 @@ dart run tool/api_smoke.dart http://127.0.0.1:3100/api
 
 Registra un usuario temporal y recorre registro, niveles, lecciones, práctica,
 respuesta SRS, estadísticas y finalización de lección.
+
+## 7. Suscripciones
+
+Modelo elegido:
+
+- **Google Play Billing** para la app Android.
+- **Stripe Checkout + Customer Portal** para la web.
+- **2 días de prueba** configurados como oferta en Google Play y como
+  `trial_period_days: 2` en Stripe.
+- Las cuentas que ya existían reciben **48 h de prueba legacy** una sola vez,
+  la primera vez que se arranca con `SUBSCRIPTIONS_ENFORCED=true`.
+- Todo el contenido queda detrás del acceso salvo login, estado de suscripción,
+  webhooks y healthcheck.
+
+### Variables de entorno
+
+Ver `backend/.env.example`. Lo importante:
+
+```text
+SUBSCRIPTIONS_ENFORCED=false     # no bloquear nada hasta configurar todo
+BILLING_MOCK=false               # permite activar una suscripción de prueba
+LEGACY_TRIAL_HOURS=48
+GOOGLE_PLAY_PACKAGE_NAME=...
+GOOGLE_PLAY_PRODUCT_IDS=...
+GOOGLE_PLAY_SERVICE_ACCOUNT_JSON=...
+GOOGLE_RTDN_SECRET=...
+STRIPE_SECRET_KEY=...
+STRIPE_WEBHOOK_SECRET=...
+STRIPE_PRICE_MONTHLY=...
+STRIPE_PRICE_YEARLY=...
+PUBLIC_APP_URL=https://vocabulariojapones.com
+```
+
+### Endpoints
+
+| Método | Ruta | Uso |
+| --- | --- | --- |
+| GET | `/api/subscription/status` | Entitlement, trial y planes |
+| POST | `/api/subscription/google/verify` | Verificar purchaseToken |
+| POST | `/api/subscription/google/rtdn` | Pub/Sub RTDN (secreto) |
+| POST | `/api/subscription/stripe/checkout` | Crear Checkout Session |
+| POST | `/api/subscription/stripe/portal` | Customer Portal |
+| POST | `/api/webhooks/stripe` | Webhook firmado |
+| POST | `/api/subscription/mock/activate` | Solo con `BILLING_MOCK=true` |
+| POST | `/api/subscription/mock/reset` | Solo con `BILLING_MOCK=true` |
+
+Cuando el acceso está cerrado, el backend responde `402` con:
+
+```json
+{
+  "error": "subscription_required",
+  "message": "Tu prueba ha terminado...",
+  "entitlement": { "active": false, "source": "none", "...": "..." }
+}
+```
+
+### Google Play: puesta en marcha
+
+1. Crear la app en Play Console con el package
+   `com.vocabulariojapones.vocabulario_japones`.
+2. Crear suscripción `vocabulario_premium` con dos planes base:
+   `monthly` y `yearly`.
+3. Añadir a cada plan una oferta de **2 días gratis**.
+4. Crear cuenta de servicio en Google Cloud con Android Publisher API y darle
+   acceso en Play Console → Usuarios y permisos (Finanzas).
+5. Configurar `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` y
+   `GOOGLE_PLAY_PRODUCT_IDS=vocabulario_premium_monthly,vocabulario_premium_yearly`.
+6. Configurar Pub/Sub + Real-time Developer Notifications apuntando a
+   `https://.../api/subscription/google/rtdn?secret=...`.
+7. Subir un AAB a internal testing y probar con license testers. El APK
+   sideload no puede consultar productos reales de Play.
+
+### Stripe: puesta en marcha
+
+1. Crear producto y dos precios (mensual/anual).
+2. Configurar `STRIPE_SECRET_KEY`, `STRIPE_PRICE_MONTHLY`,
+   `STRIPE_PRICE_YEARLY`.
+3. Webhook a `https://.../api/webhooks/stripe` con eventos:
+   `checkout.session.completed`, `customer.subscription.*`, `invoice.paid`,
+   `invoice.payment_failed`.
+4. Activar Customer Portal en Stripe.
+5. Configurar `STRIPE_WEBHOOK_SECRET`.
+
+### Prueba sin credenciales
+
+```text
+SUBSCRIPTIONS_ENFORCED=true
+BILLING_MOCK=true
+```
+
+Después de registrarte, la app mostrará el paywall y un botón para activar una
+suscripción mock de 2 días. En la web, el mismo estado aparece en `/suscripcion`.
+No usar `BILLING_MOCK=true` en producción.

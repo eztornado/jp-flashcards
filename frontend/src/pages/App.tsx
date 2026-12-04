@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { AppShell, Button, Card, Center, Group, Stack, Text, Title, Burger, Drawer, ScrollArea, SegmentedControl, Avatar } from '@mantine/core'
-import { IconEye, IconRefresh, IconVolume, IconMessageCircle, IconBrain, IconSettings, IconBook2, IconLogout } from '@tabler/icons-react'
+import { IconEye, IconRefresh, IconVolume, IconMessageCircle, IconBrain, IconSettings, IconBook2, IconLogout, IconCreditCard } from '@tabler/icons-react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useDisclosure } from '@mantine/hooks'
 import { useAuth } from '../contexts/AuthContext'
@@ -133,6 +133,15 @@ export default function App() {
               Lecciones
             </Button>
             <Button
+              component={Link}
+              to="/suscripcion"
+              leftSection={<IconCreditCard size={16} />}
+              onClick={close}
+              fullWidth
+            >
+              Suscripción
+            </Button>
+            <Button
               leftSection={<IconLogout size={16} />}
               onClick={handleLogout}
               fullWidth
@@ -167,6 +176,9 @@ export default function App() {
                 </Button>
                 <Button variant="subtle" component={Link} to="/lecciones" leftSection={<IconBook2 size={16} />}>
                   Lecciones
+                </Button>
+                <Button variant="subtle" component={Link} to="/suscripcion" leftSection={<IconCreditCard size={16} />}>
+                  Suscripción
                 </Button>
                 {isAdmin && (
                   <Button variant="subtle" component={Link} to="/admin">Admin</Button>
