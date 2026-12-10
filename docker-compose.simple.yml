@@ -9,6 +9,9 @@ services:
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
+      # El pool usa timezone Z: fijamos el servidor en UTC para que
+      # CURRENT_TIMESTAMP escriba siempre en UTC.
+      - --default-time-zone=+00:00
     environment:
       - MYSQL_ROOT_PASSWORD=jp-root-dev
       - MYSQL_DATABASE=jp_flashcards

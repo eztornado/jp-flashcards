@@ -608,10 +608,21 @@ app.use(
 // Auth middleware (must be after express.json and before routes)
 app.use(authMiddleware);
 
-// Healthcheck endpoint - siempre devuelve 200
-app.get("/health", (req, res) => {
-  res.json({ status: "ok" });
-});
+// Healthcheck endpoint - siempre devuelve 200, pero informa del estado de la BD
+// (check cacheado 5 s para no martillear MySQL con los healthchecks).
+let lastDbCheck: { at: number; ok: boolean } = { at: 0, ok: true };
+app.get("/health", asyncH(async (req, res) => {
+  const now = Date.now();
+  if (now - lastDbCheck.at > 5_000) {
+    try {
+      await get(db, "SELECT 1");
+      lastDbCheck = { at: now, ok: true };
+    } catch {
+      lastDbCheck = { at: now, ok: false };
+    }
+  }
+  res.json({ status: "ok", db: lastDbCheck.ok });
+}));
 
 // Auth routes
 app.use("/api/auth", createAuthRoutes(db));
@@ -1998,11 +2009,12 @@ app.post("/api/chat/sessions/:id/messages", asyncH(async (req, res) => {
 app.delete("/api/chat/sessions/:id", asyncH(async (req, res) => {
   const sessionId = Number(req.params.id);
 
-  // Primero eliminar mensajes
-  await run(db, "DELETE FROM chat_messages WHERE session_id = ?", [sessionId]);
-
-  // Luego eliminar sesión
-  const info = await run(db, "DELETE FROM chat_sessions WHERE id = ?", [sessionId]);
+  // Mensajes y sesión se borran de forma atómica: si falla el borrado de la
+  // sesión no quedan sus mensajes huérfanos a medias.
+  const info = await withTransaction(db, async (tx) => {
+    await tx.run("DELETE FROM chat_messages WHERE session_id = ?", [sessionId]);
+    return tx.run("DELETE FROM chat_sessions WHERE id = ?", [sessionId]);
+  });
 
   if (info.changes === 0) {
     return res.status(404).json({ error: "Session not found" });
@@ -2014,6 +2026,48 @@ app.delete("/api/chat/sessions/:id", asyncH(async (req, res) => {
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || "0.0.0.0"; // 0.0.0.0 = todas las interfaces
 
+// Traduce errores habituales de MySQL a códigos HTTP razonables.
+//  -> 409 duplicados/clave ajena, 400 datos inválidos, 503 BD no disponible.
+function httpStatusForDbError(err: any): number | null {
+  const code: string = err?.code ?? "";
+  if (
+    code === "ER_DUP_ENTRY" ||
+    code === "ER_DUP_UNIQUE" ||
+    code === "ER_NO_REFERENCED_ROW" ||
+    code === "ER_NO_REFERENCED_ROW_2" ||
+    code === "ER_ROW_IS_REFERENCED" ||
+    code === "ER_ROW_IS_REFERENCED_2"
+  ) {
+    return 409;
+  }
+  if (
+    code === "ER_BAD_NULL_ERROR" ||
+    code === "ER_DATA_TOO_LONG" ||
+    code === "ER_TRUNCATED_DATA" ||
+    code === "WARN_DATA_TRUNCATED" ||
+    code === "ER_BAD_DATA"
+  ) {
+    return 400;
+  }
+  if (
+    [
+      "ECONNREFUSED",
+      "ECONNRESET",
+      "ETIMEDOUT",
+      "ENOTFOUND",
+      "EPIPE",
+      "EHOSTUNREACH",
+      "ENETUNREACH",
+      "PROTOCOL_CONNECTION_LOST",
+      "ER_ACCESS_DENIED_ERROR",
+      "ER_BAD_DB_ERROR",
+    ].includes(code)
+  ) {
+    return 503;
+  }
+  return null;
+}
+
 // Middleware global de errores: captura los rechazos de los handlers async
 // (envueltos con asyncH) y cualquier error lanzado en las rutas.
 app.use(
@@ -2023,11 +2077,20 @@ app.use(
     res: express.Response,
     _next: express.NextFunction,
   ) => {
+    const status = httpStatusForDbError(err) ?? 500;
     console.error(
-      `[ERROR] ${req.method} ${req.originalUrl}: ${err?.message || err}`,
+      `[ERROR] ${req.method} ${req.originalUrl}: ${err?.code ? `[${err.code}] ` : ""}${
+        err?.message || err
+      }`,
     );
     if (!res.headersSent) {
-      res.status(500).json({ error: "Error interno del servidor" });
+      const message =
+        status === 503
+          ? "Base de datos no disponible; inténtalo en unos segundos"
+          : status === 409
+            ? "Registro duplicado"
+            : "Error interno del servidor";
+      res.status(status).json({ error: message });
     }
   },
 );
@@ -2039,6 +2102,27 @@ const server = app.listen(PORT, HOST, () => {
 // La generación de lecciones puede tardar varios minutos (OCR + LLM).
 // El timeout por defecto de Node (5 min) corta la petición antes de terminar.
 server.requestTimeout = 15 * 60 * 1000;
+
+// Cierre ordenado (SIGTERM de Docker en stop/redeploy, Ctrl+C en local):
+// deja de aceptar peticiones, espera a las activas y cierra el pool de MySQL.
+let shuttingDown = false;
+function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[INFO] ${signal} recibido: cerrando servidor y pool MySQL...`);
+  server.close(() => {
+    db.end()
+      .then(() => process.exit(0))
+      .catch(() => process.exit(0));
+  });
+  // Si alguna petición activa no termina, salimos igualmente tras 10 s.
+  setTimeout(() => {
+    console.warn("[INFO] Cierre forzado tras timeout de gracia (10 s)");
+    process.exit(0);
+  }, 10_000).unref();
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
 
 // Handler global de errores no tratados
 process.on('unhandledRejection', (reason, promise) => {
