@@ -59,13 +59,20 @@ const TABLE_ORDER = [
 
 function translateType(sqliteType: string, colName: string, inPkOrUnique: boolean): string {
   const t = sqliteType.toUpperCase();
-  if (inPkOrUnique) return "VARCHAR(255)"; // TEXT no puede ser indexado sin prefijo
+  // INTEGER PRIMARY KEY AUTOINCREMENT necesita INT: se comprueba antes que
+  // la conversión a VARCHAR de columnas indexadas.
   if (t.startsWith("INT")) return "INT"; // INTEGER, INT, BIGINT, SMALLINT...
   if (t.startsWith("REAL") || t.startsWith("FLOAT") || t.startsWith("DOUBLE")) return "DOUBLE";
   if (t.startsWith("DATETIME") || t.startsWith("TIMESTAMP")) return "DATETIME";
   if (t.startsWith("DATE")) return "DATE";
   if (t.startsWith("BOOLEAN") || t.startsWith("BOOL")) return "TINYINT(1)";
-  if (t.startsWith("DECIMAL") || t.startsWith("NUMERIC")) return "DOUBLE";
+  if (t.startsWith("DECIMAL") || t.startsWith("NUMERIC")) {
+    // Conserva la precisión declarada (p. ej. importes monetarios);
+    // sin parámetros cae a DOUBLE, suficiente para ratios como ease.
+    const m = t.match(/\((\d+)\s*,\s*(\d+)\)/);
+    return m ? `DECIMAL(${m[1]},${m[2]})` : "DOUBLE";
+  }
+  if (inPkOrUnique) return "VARCHAR(255)"; // TEXT no puede ser indexado sin prefijo
   if (/^VARCHAR\s*\(\d+\)/.test(t)) return t.replace(/\s+/, ""); // VARCHAR(n) tal cual
   if (t.startsWith("TEXT")) return "LONGTEXT";
   if (t.startsWith("BLOB")) return "LONGBLOB";
@@ -80,19 +87,6 @@ function translateDefault(rest: string, mysqlType: string): string {
   if (/^(LONGTEXT|LONGBLOB)$/i.test(mysqlType)) return "";
   // El escapado de comillas de SQLite ('') es válido también en MySQL.
   return ` DEFAULT ${m[1]}`;
-}
-
-/**
- * Definición de columna para ALTER TABLE ADD COLUMN (sin PRIMARY KEY ni
- * AUTO_INCREMENT, que no se pueden añadir sobre una tabla ya creada).
- */
-function translateColumnDef(
-  name: string,
-  sqliteType: string,
-  indexed: boolean,
-): string {
-  const mysqlType = translateType(sqliteType, name, indexed);
-  return `\`${name}\` ${mysqlType}`;
 }
 
 /** Convierte el CREATE TABLE de sqlite en uno compatible con MySQL. */
@@ -258,13 +252,36 @@ async function main() {
     );
 
     // Columnas de SQLite que faltan en MySQL: se añaden con ALTER TABLE en
-    // lugar de descartar sus datos en silencio.
+    // lugar de descartar sus datos en silencio. Se respeta NOT NULL/DEFAULT
+    // para que las filas ya existentes no queden a NULL (evita NaN en el SRS).
     const missing = sqliteColInfo.filter((c) => !mysqlCols.has(String(c.name).toLowerCase()));
     for (const col of missing) {
       const name = String(col.name);
-      const colDef = translateColumnDef(name, String(col.type || "TEXT"), indexedCols.has(name.toLowerCase()));
-      // Nota: sin PRIMARY KEY/AUTO_INCREMENT, que no se pueden añadir por ALTER.
+      const mysqlType = translateType(
+        String(col.type || "TEXT"),
+        name,
+        indexedCols.has(name.toLowerCase()),
+      );
+      let colDef = `\`${name}\` ${mysqlType}`;
+      const notNull = Number(col.notnull) === 1;
+      const dflt = col.dflt_value != null ? String(col.dflt_value) : null;
+      // DEFAULT literal solo en tipos que lo admiten (TEXT/BLOB no).
+      const acceptsDefault = !/^(LONGTEXT|LONGBLOB)$/i.test(mysqlType);
+      if (notNull && dflt != null && acceptsDefault) colDef += ` NOT NULL DEFAULT ${dflt}`;
       await mysqlConn.query(`ALTER TABLE \`${table}\` ADD COLUMN ${colDef}`);
+      // Backfill: si no se pudo declarar NOT NULL DEFAULT, rellena los NULL
+      // de las filas preexistentes con el default del esquema original.
+      if (dflt != null && (!acceptsDefault || !(notNull && acceptsDefault))) {
+        await mysqlConn.query(
+          `UPDATE \`${table}\` SET \`${name}\` = ? WHERE \`${name}\` IS NULL`,
+          [dflt],
+        );
+      }
+      if (notNull && dflt == null) {
+        console.warn(
+          `[migrate] ${table}.${name}: columna NOT NULL sin DEFAULT; las filas preexistentes quedan a NULL`,
+        );
+      }
       mysqlCols.add(name.toLowerCase());
       console.log(`[migrate] ${table}: columna añadida \`${name}\``);
     }

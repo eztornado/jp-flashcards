@@ -10,6 +10,10 @@ export function mysqlConfigFromEnv() {
 }
 export function createDb() {
     const cfg = mysqlConfigFromEnv();
+    if (!process.env.MYSQL_PASSWORD) {
+        console.warn("[db] MYSQL_PASSWORD no está definida: se intentará conectar con contraseña vacía. " +
+            "Define MYSQL_PASSWORD en el .env (en Docker el compose ya la exige).");
+    }
     return mysql.createPool({
         ...cfg,
         connectionLimit: Number(process.env.MYSQL_CONNECTION_LIMIT || 10),
