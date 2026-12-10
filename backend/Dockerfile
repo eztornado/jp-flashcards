@@ -4,6 +4,7 @@ FROM node:20-alpine AS builder
 WORKDIR /app
 
 # Instalar dependencias de compilación para módulos nativos
+# (better-sqlite3 en devDependencies solo se usa para el script de migración)
 RUN apk add --no-cache python3 make g++
 
 # Copiar package files primero para mejor cache
@@ -28,22 +29,20 @@ WORKDIR /app
 # usa el Chromium del sistema; font-noto-cjk renderiza el japonés en el PDF)
 RUN apk add --no-cache curl chromium font-noto-cjk
 
-# Instalar dependencias de producción
+# Instalar SOLO dependencias de producción (mysql2 es JavaScript puro:
+# ya no hacen falta toolchains para compilar módulos nativos en producción).
 COPY package*.json ./
-RUN npm ci --only=production || npm ci
+RUN npm ci --omit=dev
 
 # Copiar archivos construidos
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/create-admin.js ./create-admin.js
 
-# Crear directorio para datos
-RUN mkdir -p /app/data
-
 # Exponer puerto
 EXPOSE 3000
 
-# Variable de entorno para datos
-ENV DATA_PATH=/app/data
+# Configuración de la base de datos MySQL (sobrescribir en runtime con
+# las variables MYSQL_* del compose o del entorno)
 ENV PORT=3000
 ENV HOST=0.0.0.0
 

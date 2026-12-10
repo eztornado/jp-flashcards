@@ -4,19 +4,46 @@
 version: '3.8'
 
 services:
+  mysql:
+    image: mysql:8.4
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      - MYSQL_ROOT_PASSWORD=jp-root-dev
+      - MYSQL_DATABASE=jp_flashcards
+      - MYSQL_USER=jp
+      - MYSQL_PASSWORD=jp-dev
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
   backend:
     build: ./backend
     ports:
       - "3000:3000"
-    volumes:
-      - ./backend/data:/app/data
-      - ./html:/app/html
+    depends_on:
+      mysql:
+        condition: service_healthy
     environment:
       - PORT=3000
       - HOST=0.0.0.0
       - NODE_ENV=development
+      - JWT_SECRET=jp-flashcards-dev-secret
+      - MYSQL_HOST=mysql
+      - MYSQL_PORT=3306
+      - MYSQL_USER=jp
+      - MYSQL_PASSWORD=jp-dev
+      - MYSQL_DATABASE=jp_flashcards
       # Lecciones .html montadas desde el repositorio
       - LESSONS_PATH=/app/html
+    volumes:
+      - ./html:/app/html
 
   frontend:
     build: ./frontend
@@ -24,3 +51,6 @@ services:
       - "80:80"
     depends_on:
       - backend
+
+volumes:
+  mysql-data:

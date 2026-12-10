@@ -1,14 +1,43 @@
 services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-jp-root-cambia-en-produccion}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-jp_flashcards}
+      - MYSQL_USER=${MYSQL_USER:-jp}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-jp-cambia-en-produccion}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
   backend:
     restart: unless-stopped
     build:
       context: ./backend
       dockerfile: Dockerfile
+    depends_on:
+      mysql:
+        condition: service_healthy
     environment:
       - PORT=3000
       - HOST=0.0.0.0
       - NODE_ENV=production
       - JWT_SECRET=${JWT_SECRET:-jp-flashcards-dev-secret-cambia-en-produccion}
+      # Base de datos MySQL
+      - MYSQL_HOST=mysql
+      - MYSQL_PORT=3306
+      - MYSQL_USER=${MYSQL_USER:-jp}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-jp-cambia-en-produccion}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-jp_flashcards}
       # Configuración llama.cpp (prioridad sobre Ollama si está configurado)
       - LLAMACPP_HOST=${LLAMACPP_HOST:-}
       - LLAMACPP_MODEL=${LLAMACPP_MODEL:-gemma4:12b}
@@ -26,7 +55,6 @@ services:
       # Lecciones .html montadas desde el repositorio
       - LESSONS_PATH=/app/html
     volumes:
-      - jp-data:/app/data
       - ./html:/app/html
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://127.0.0.1:3000/health || exit 1"]
@@ -44,4 +72,4 @@ services:
         condition: service_healthy
 
 volumes:
-  jp-data:
+  mysql-data:
