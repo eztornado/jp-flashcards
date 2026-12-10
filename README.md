@@ -17,7 +17,7 @@ Proyecto ejemplo producción: https://jpflags.tornadocore.es/
 - 📱 **App móvil Vocabulario Japonés**: niveles, gramática tipo Duolingo, repaso espaciado y escritura de kanji con reconocimiento local ([documentación](docs/VOCABULARIO-JAPONES.md)).
 
 ## Contenido
-- **backend** → API REST (Express + TypeScript + better-sqlite3).
+- **backend** → API REST (Express + TypeScript + MySQL con mysql2).
 - **frontend** → React + Vite + Mantine.
 - **docker-compose.yml** → Configuración Docker para producción.
 
@@ -122,22 +122,33 @@ Ver [DOCKER_DEPLOYMENT.md](DOCKER_DEPLOYMENT.md) para instrucciones detalladas.
 > (p. ej. `gemma4`) está cargando en el router de llama.cpp. El backend lo
 > reintenta una vez y, si persiste, devuelve un error explicativo.
 
-## 💾 Persistencia de Datos
+## 💾 Persistencia de Datos (MySQL)
 
 ### Local
-- **Backend**: `backend/data/words.sqlite` (ignorado por git, ver `.gitignore`)
+- MySQL/MariaDB en `127.0.0.1:3306`, configurado con las variables `MYSQL_*` del `.env`.
 
 ### Docker / Coolify
-- **Volumen**: `jp-data:/app/data`
-- **Backup**: `docker cp <contenedor>:/app/data ./backup`
+- **Servicio**: `mysql:8.4` (utf8mb4) + **volumen**: `mysql-data:/var/lib/mysql`
+- **Backup**: `docker exec jp-mysql mysqldump -u jp -p<contraseña> jp_flashcards > backup.sql`
+- **Restaurar**: `docker exec -i jp-mysql mysql -u jp -p<contraseña> jp_flashcards < backup.sql`
 
-> ⚠️ La base de datos **no forma parte de la imagen** (Dockerfile sólo copia
-> `dist/` y `.dockerignore` excluye `data`), y en runtime se sirve desde el
-> volumen `jp-data` montado en `/app/data`. Por eso un despliegue no puede
-> sobrescribir los datos de producción.
->
-> Para que se mantenga así: no uses `docker compose down -v` (elimina volúmenes)
-> y no cambies el montaje por un bind-mount a `./backend/data`.
+> ⚠️ La base de datos vive en el volumen `mysql-data`: no uses
+> `docker compose down -v` (elimina volúmenes) ni cambies el nombre del volumen
+> entre despliegues.
+
+### Migrar desde una instalación antigua (SQLite)
+
+Si venías de la versión con SQLite y quieres conservar vocabulario, usuarios,
+progreso y suscripciones, exporta la base con:
+
+```bash
+cd backend
+MYSQL_HOST=... MYSQL_USER=... MYSQL_PASSWORD=... MYSQL_DATABASE=jp_flashcards \
+SQLITE_PATH=/ruta/al/words.sqlite npm run migrate:sqlite
+```
+
+Ejecútala contra una base MySQL vacía (crea las tablas que falten, copia índices
+y datos). `better-sqlite3` solo se necesita aquí, como devDependency.
 
 ## 🔧 Configuración
 
@@ -147,6 +158,13 @@ Ver [DOCKER_DEPLOYMENT.md](DOCKER_DEPLOYMENT.md) para instrucciones detalladas.
 # Backend
 # - Seguridad (obligatorio)
 JWT_SECRET=un-secreto-largo-y-aleatorio
+
+# - Base de datos MySQL (obligatorio)
+MYSQL_HOST=127.0.0.1     # en Docker: mysql
+MYSQL_PORT=3306
+MYSQL_USER=jp
+MYSQL_PASSWORD=una-contraseña
+MYSQL_DATABASE=jp_flashcards
 
 # - IA (opcional)
 OLLAMA_HOST=http://ollama:11434  # Para IA local
@@ -231,7 +249,7 @@ docker logs jp-flashcards-frontend -f
 ### Acceder a la Base de Datos
 ```bash
 docker exec -it jp-flashcards-backend sh
-sqlite3 /app/data/words.sqlite
+docker exec -it jp-mysql mysql -u jp -p jp_flashcards
 ```
 
 ### Recrear Contenedores

@@ -3,6 +3,8 @@ import fs from "fs";
 import { z } from "zod";
 import { google } from "googleapis";
 import Stripe from "stripe";
+import { exec, get, run, all, withTransaction, ensureIndex } from "./db.js";
+import { asyncH } from "./async-handler.js";
 const ENFORCED = process.env.SUBSCRIPTIONS_ENFORCED === "true";
 const MOCK = process.env.BILLING_MOCK === "true";
 const LEGACY_TRIAL_HOURS = Math.max(1, Number(process.env.LEGACY_TRIAL_HOURS || "48"));
@@ -85,63 +87,64 @@ export function subscriptionsEnforced() {
 export function billingMockEnabled() {
     return MOCK;
 }
-export function ensureSubscriptionSchema(db) {
-    db.exec(`
+export async function ensureSubscriptionSchema(db) {
+    await exec(db, `
     CREATE TABLE IF NOT EXISTS subscriptions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL,
-      provider TEXT NOT NULL CHECK(provider IN ('google_play', 'stripe', 'manual', 'mock')),
-      provider_subscription_id TEXT NOT NULL,
-      product_id TEXT,
-      status TEXT NOT NULL,
-      current_period_start TEXT,
-      current_period_end TEXT,
-      trial_start TEXT,
-      trial_end TEXT,
-      auto_renew INTEGER NOT NULL DEFAULT 0,
-      cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
-      raw TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      UNIQUE(provider, provider_subscription_id)
-    );
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      user_id INT NOT NULL,
+      provider VARCHAR(20) NOT NULL CHECK(provider IN ('google_play', 'stripe', 'manual', 'mock')),
+      provider_subscription_id VARCHAR(255) NOT NULL,
+      product_id VARCHAR(255) NULL,
+      status VARCHAR(20) NOT NULL,
+      current_period_start VARCHAR(40) NULL,
+      current_period_end VARCHAR(40) NULL,
+      trial_start VARCHAR(40) NULL,
+      trial_end VARCHAR(40) NULL,
+      auto_renew TINYINT NOT NULL DEFAULT 0,
+      cancel_at_period_end TINYINT NOT NULL DEFAULT 0,
+      raw LONGTEXT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      UNIQUE KEY uq_subscriptions_provider_sub (provider, provider_subscription_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
-    db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_subscriptions_user
-    ON subscriptions (user_id, status);
-  `);
-    db.exec(`
+    await ensureIndex(db, "subscriptions", "idx_subscriptions_user", 
+    // El prefijo (20) permite indexar aunque la columna sea TEXT (BD migrada desde SQLite).
+    "CREATE INDEX idx_subscriptions_user ON subscriptions (user_id, status(20))").catch(() => {
+        // El índice ya existe en arranques posteriores.
+    });
+    await exec(db, `
     CREATE TABLE IF NOT EXISTS subscription_customers (
-      user_id INTEGER NOT NULL,
-      provider TEXT NOT NULL,
-      customer_id TEXT NOT NULL,
-      created_at TEXT NOT NULL,
+      user_id INT NOT NULL,
+      provider VARCHAR(20) NOT NULL,
+      customer_id VARCHAR(255) NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
       PRIMARY KEY (user_id, provider),
-      UNIQUE (provider, customer_id)
-    );
+      UNIQUE KEY uq_subscription_customers_customer (provider, customer_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
-    db.exec(`
+    await exec(db, `
     CREATE TABLE IF NOT EXISTS subscription_events (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER,
-      provider TEXT NOT NULL,
-      event_type TEXT NOT NULL,
-      payload TEXT,
-      created_at TEXT NOT NULL
-    );
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      user_id INT NULL,
+      provider VARCHAR(20) NOT NULL,
+      event_type VARCHAR(64) NOT NULL,
+      payload LONGTEXT NULL,
+      created_at VARCHAR(40) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
-    db.exec(`
+    await exec(db, `
     CREATE TABLE IF NOT EXISTS legacy_trials (
-      user_id INTEGER PRIMARY KEY,
-      started_at TEXT NOT NULL,
-      ends_at TEXT NOT NULL
-    );
+      user_id INT PRIMARY KEY,
+      started_at VARCHAR(40) NOT NULL,
+      ends_at VARCHAR(40) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
-    db.exec(`
+    await exec(db, `
     CREATE TABLE IF NOT EXISTS app_settings (
-      key TEXT PRIMARY KEY,
+      \`key\` VARCHAR(191) PRIMARY KEY,
       value TEXT NOT NULL
-    );
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
     // Las cuentas existentes reciben 48 h una sola vez, justo cuando se activa
     // la suscripción por primera vez. Si la enforcement está apagada no se toca
@@ -149,27 +152,23 @@ export function ensureSubscriptionSchema(db) {
     if (!ENFORCED)
         return;
     const key = "legacy_trial_granted_at";
-    const already = db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key);
+    const already = await get(db, "SELECT value FROM app_settings WHERE `key` = ?", [key]);
     if (already)
         return;
     const now = new Date();
     const ends = new Date(now.getTime() + LEGACY_TRIAL_HOURS * 60 * 60 * 1000);
-    const users = db
-        .prepare("SELECT id FROM users WHERE role = 'USER'")
-        .all();
-    const insertTrial = db.prepare(`INSERT OR IGNORE INTO legacy_trials (user_id, started_at, ends_at)
-     VALUES (?, ?, ?)`);
-    const tx = db.transaction(() => {
+    const users = await all(db, "SELECT id FROM users WHERE role = 'USER'");
+    await withTransaction(db, async (tx) => {
         for (const user of users) {
-            const hasSubscription = db
-                .prepare("SELECT 1 FROM subscriptions WHERE user_id = ? LIMIT 1")
-                .get(user.id);
+            const hasSubscription = await get(tx, "SELECT 1 FROM subscriptions WHERE user_id = ? LIMIT 1", [user.id]);
             if (!hasSubscription)
-                insertTrial.run(user.id, now.toISOString(), ends.toISOString());
+                await run(tx, "INSERT IGNORE INTO legacy_trials (user_id, started_at, ends_at) VALUES (?, ?, ?)", [user.id, now.toISOString(), ends.toISOString()]);
         }
-        db.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?)").run(key, now.toISOString());
+        await run(tx, "INSERT INTO app_settings (`key`, value) VALUES (?, ?)", [
+            key,
+            now.toISOString(),
+        ]);
     });
-    tx();
     console.log(`[subscriptions] prueba legacy de ${LEGACY_TRIAL_HOURS} h concedida a ${users.length} cuentas`);
 }
 function parseDate(value) {
@@ -212,7 +211,7 @@ function daysRemaining(until, now) {
         return null;
     return Math.max(0, Math.ceil((until.getTime() - now.getTime()) / DAY_MS));
 }
-export function getEntitlement(db, userId, role, now = new Date()) {
+export async function getEntitlement(db, userId, role, now = new Date()) {
     const checkedAt = now.toISOString();
     if (!ENFORCED) {
         return {
@@ -246,13 +245,11 @@ export function getEntitlement(db, userId, role, now = new Date()) {
             checkedAt,
         };
     }
-    const rows = db
-        .prepare(`SELECT * FROM subscriptions WHERE user_id = ?
-       ORDER BY CASE status
-         WHEN 'active' THEN 0 WHEN 'trialing' THEN 0 WHEN 'grace' THEN 1
-         WHEN 'past_due' THEN 2 WHEN 'canceled' THEN 3 ELSE 4 END,
-         COALESCE(current_period_end, trial_end, '') DESC`)
-        .all(userId);
+    const rows = await all(db, `SELECT * FROM subscriptions WHERE user_id = ?
+     ORDER BY CASE status
+       WHEN 'active' THEN 0 WHEN 'trialing' THEN 0 WHEN 'grace' THEN 1
+       WHEN 'past_due' THEN 2 WHEN 'canceled' THEN 3 ELSE 4 END,
+       COALESCE(current_period_end, trial_end, '') DESC`, [userId]);
     const activeRow = rows.find((row) => isSubscriptionActive(row, now));
     if (activeRow) {
         const until = parseDate(activeRow.trial_end) ||
@@ -273,9 +270,7 @@ export function getEntitlement(db, userId, role, now = new Date()) {
             checkedAt,
         };
     }
-    const trial = db
-        .prepare("SELECT * FROM legacy_trials WHERE user_id = ?")
-        .get(userId);
+    const trial = await get(db, "SELECT * FROM legacy_trials WHERE user_id = ?", [userId]);
     const trialEnd = parseDate(trial?.ends_at);
     if (trialEnd && trialEnd.getTime() > now.getTime()) {
         return {
@@ -309,12 +304,12 @@ export function getEntitlement(db, userId, role, now = new Date()) {
     };
 }
 export function requireEntitlement(db) {
-    return (req, res, next) => {
+    return asyncH(async (req, res, next) => {
         if (!ENFORCED)
             return next();
         if (!req.user)
             return res.status(401).json({ error: "No token provided" });
-        const entitlement = getEntitlement(db, req.user.id, req.user.role);
+        const entitlement = await getEntitlement(db, req.user.id, req.user.role);
         if (entitlement.active)
             return next();
         return res.status(402).json({
@@ -322,34 +317,64 @@ export function requireEntitlement(db) {
             message: "Tu prueba ha terminado. Suscríbete para seguir estudiando.",
             entitlement,
         });
-    };
+    });
 }
-function upsertSubscription(db, data) {
+async function upsertSubscription(db, data) {
     const now = new Date().toISOString();
-    const existing = db
-        .prepare(`SELECT * FROM subscriptions
-       WHERE provider = ? AND provider_subscription_id = ?`)
-        .get(data.provider, data.providerSubscriptionId);
+    const existing = await get(db, `SELECT * FROM subscriptions
+     WHERE provider = ? AND provider_subscription_id = ?`, [data.provider, data.providerSubscriptionId]);
     if (existing) {
-        db.prepare(`UPDATE subscriptions SET
+        await run(db, `UPDATE subscriptions SET
         user_id = ?, product_id = ?, status = ?, current_period_start = ?,
         current_period_end = ?, trial_start = ?, trial_end = ?,
         auto_renew = ?, cancel_at_period_end = ?, raw = ?, updated_at = ?
-       WHERE id = ?`).run(data.userId, data.productId, data.status, data.currentPeriodStart ?? existing.current_period_start, data.currentPeriodEnd ?? existing.current_period_end, data.trialStart ?? existing.trial_start, data.trialEnd ?? existing.trial_end, data.autoRenew ? 1 : 0, data.cancelAtPeriodEnd ? 1 : 0, data.raw === undefined ? existing.raw : JSON.stringify(data.raw), now, existing.id);
+       WHERE id = ?`, [
+            data.userId,
+            data.productId,
+            data.status,
+            data.currentPeriodStart ?? existing.current_period_start,
+            data.currentPeriodEnd ?? existing.current_period_end,
+            data.trialStart ?? existing.trial_start,
+            data.trialEnd ?? existing.trial_end,
+            data.autoRenew ? 1 : 0,
+            data.cancelAtPeriodEnd ? 1 : 0,
+            data.raw === undefined ? existing.raw : JSON.stringify(data.raw),
+            now,
+            existing.id,
+        ]);
     }
     else {
-        db.prepare(`INSERT INTO subscriptions
+        await run(db, `INSERT INTO subscriptions
         (user_id, provider, provider_subscription_id, product_id, status,
          current_period_start, current_period_end, trial_start, trial_end,
          auto_renew, cancel_at_period_end, raw, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(data.userId, data.provider, data.providerSubscriptionId, data.productId, data.status, data.currentPeriodStart ?? null, data.currentPeriodEnd ?? null, data.trialStart ?? null, data.trialEnd ?? null, data.autoRenew ? 1 : 0, data.cancelAtPeriodEnd ? 1 : 0, data.raw === undefined ? null : JSON.stringify(data.raw), now, now);
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+            data.userId,
+            data.provider,
+            data.providerSubscriptionId,
+            data.productId,
+            data.status,
+            data.currentPeriodStart ?? null,
+            data.currentPeriodEnd ?? null,
+            data.trialStart ?? null,
+            data.trialEnd ?? null,
+            data.autoRenew ? 1 : 0,
+            data.cancelAtPeriodEnd ? 1 : 0,
+            data.raw === undefined ? null : JSON.stringify(data.raw),
+            now,
+            now,
+        ]);
     }
-    db.prepare(`INSERT INTO subscription_events (user_id, provider, event_type, payload, created_at)
-     VALUES (?, ?, ?, ?, ?)`).run(data.userId, data.provider, "subscription.updated", JSON.stringify({ status: data.status, productId: data.productId }), now);
-    return db
-        .prepare(`SELECT * FROM subscriptions
-       WHERE provider = ? AND provider_subscription_id = ?`)
-        .get(data.provider, data.providerSubscriptionId);
+    await run(db, `INSERT INTO subscription_events (user_id, provider, event_type, payload, created_at)
+     VALUES (?, ?, ?, ?, ?)`, [
+        data.userId,
+        data.provider,
+        "subscription.updated",
+        JSON.stringify({ status: data.status, productId: data.productId }),
+        now,
+    ]);
+    return (await get(db, `SELECT * FROM subscriptions
+     WHERE provider = ? AND provider_subscription_id = ?`, [data.provider, data.providerSubscriptionId]));
 }
 function mapGoogleState(state, expiry, now) {
     switch (state) {
@@ -452,16 +477,14 @@ function timestampToIso(value) {
         return null;
     return new Date(value * 1000).toISOString();
 }
-function upsertStripeSubscription(db, subscription) {
+async function upsertStripeSubscription(db, subscription) {
     const customerId = typeof subscription.customer === "string"
         ? subscription.customer
         : subscription.customer.id;
     let userId = Number(subscription.metadata?.user_id || 0);
     if (!userId) {
-        const row = db
-            .prepare(`SELECT user_id FROM subscription_customers
-         WHERE provider = 'stripe' AND customer_id = ?`)
-            .get(customerId);
+        const row = await get(db, `SELECT user_id FROM subscription_customers
+       WHERE provider = 'stripe' AND customer_id = ?`, [customerId]);
         userId = row?.user_id || 0;
     }
     if (!userId) {
@@ -507,11 +530,11 @@ async function handleStripeEvent(db, event) {
             }
             if (userId && session.customer) {
                 const customerId = typeof session.customer === "string" ? session.customer : session.customer.id;
-                db.prepare(`INSERT INTO subscription_customers (user_id, provider, customer_id, created_at)
+                await run(db, `INSERT INTO subscription_customers (user_id, provider, customer_id, created_at)
            VALUES (?, 'stripe', ?, ?)
-           ON CONFLICT(user_id, provider) DO UPDATE SET customer_id = excluded.customer_id`).run(userId, customerId, new Date().toISOString());
+           ON DUPLICATE KEY UPDATE customer_id = VALUES(customer_id)`, [userId, customerId, new Date().toISOString()]);
             }
-            upsertStripeSubscription(db, subscription);
+            await upsertStripeSubscription(db, subscription);
             break;
         }
         case "customer.subscription.created":
@@ -520,7 +543,7 @@ async function handleStripeEvent(db, event) {
         case "customer.subscription.paused":
         case "customer.subscription.resumed": {
             const subscription = event.data.object;
-            upsertStripeSubscription(db, subscription);
+            await upsertStripeSubscription(db, subscription);
             break;
         }
         case "invoice.paid":
@@ -532,7 +555,7 @@ async function handleStripeEvent(db, event) {
             if (!subscriptionId)
                 break;
             const subscription = await stripe.subscriptions.retrieve(subscriptionId);
-            upsertStripeSubscription(db, subscription);
+            await upsertStripeSubscription(db, subscription);
             break;
         }
         default:
@@ -542,17 +565,13 @@ async function handleStripeEvent(db, event) {
 export function createSubscriptionRoutes(db) {
     const router = Router();
     // GET /api/subscription/status
-    router.get("/subscription/status", (req, res) => {
+    router.get("/subscription/status", asyncH(async (req, res) => {
         if (!req.user)
             return res.status(401).json({ error: "No autenticado" });
-        const entitlement = getEntitlement(db, req.user.id, req.user.role);
-        const subscription = db
-            .prepare(`SELECT * FROM subscriptions WHERE user_id = ?
-         ORDER BY updated_at DESC LIMIT 1`)
-            .get(req.user.id);
-        const trial = db
-            .prepare("SELECT * FROM legacy_trials WHERE user_id = ?")
-            .get(req.user.id);
+        const entitlement = await getEntitlement(db, req.user.id, req.user.role);
+        const subscription = await get(db, `SELECT * FROM subscriptions WHERE user_id = ?
+       ORDER BY updated_at DESC LIMIT 1`, [req.user.id]);
+        const trial = await get(db, "SELECT * FROM legacy_trials WHERE user_id = ?", [req.user.id]);
         res.json({
             enforced: ENFORCED,
             entitlement,
@@ -588,13 +607,13 @@ export function createSubscriptionRoutes(db) {
             termsUrl: TERMS_URL,
             privacyUrl: PRIVACY_URL,
         });
-    });
+    }));
     // POST /api/subscription/google/verify
     const GoogleVerify = z.object({
         purchaseToken: z.string().min(10),
         productId: z.string().optional(),
     });
-    router.post("/subscription/google/verify", async (req, res) => {
+    router.post("/subscription/google/verify", asyncH(async (req, res) => {
         if (!req.user)
             return res.status(401).json({ error: "No autenticado" });
         if (!googlePlayConfigured()) {
@@ -608,7 +627,7 @@ export function createSubscriptionRoutes(db) {
             return res.status(400).json({ error: parsed.error.flatten() });
         try {
             await importGoogleSubscription(db, req.user.id, parsed.data.purchaseToken, parsed.data.productId);
-            const entitlement = getEntitlement(db, req.user.id, req.user.role);
+            const entitlement = await getEntitlement(db, req.user.id, req.user.role);
             return res.json({ ok: true, entitlement });
         }
         catch (error) {
@@ -625,12 +644,12 @@ export function createSubscriptionRoutes(db) {
                 message: "No se pudo verificar la compra con Google Play.",
             });
         }
-    });
+    }));
     // POST /api/subscription/stripe/checkout
     const StripeCheckout = z.object({
         plan: z.string().optional().default("monthly"),
     });
-    router.post("/subscription/stripe/checkout", async (req, res) => {
+    router.post("/subscription/stripe/checkout", asyncH(async (req, res) => {
         if (!req.user)
             return res.status(401).json({ error: "No autenticado" });
         const stripe = getStripe();
@@ -647,19 +666,17 @@ export function createSubscriptionRoutes(db) {
         if (!price)
             return res.status(400).json({ error: "plan_not_available" });
         try {
-            let customerRow = db
-                .prepare(`SELECT customer_id FROM subscription_customers
-           WHERE user_id = ? AND provider = 'stripe'`)
-                .get(req.user.id);
+            let customerRow = await get(db, `SELECT customer_id FROM subscription_customers
+         WHERE user_id = ? AND provider = 'stripe'`, [req.user.id]);
             let customerId = customerRow?.customer_id;
             if (!customerId) {
                 const customer = await stripe.customers.create({
                     metadata: { user_id: String(req.user.id), username: req.user.username },
                 });
                 customerId = customer.id;
-                db.prepare(`INSERT INTO subscription_customers (user_id, provider, customer_id, created_at)
+                await run(db, `INSERT INTO subscription_customers (user_id, provider, customer_id, created_at)
            VALUES (?, 'stripe', ?, ?)
-           ON CONFLICT(user_id, provider) DO UPDATE SET customer_id = excluded.customer_id`).run(req.user.id, customerId, new Date().toISOString());
+           ON DUPLICATE KEY UPDATE customer_id = VALUES(customer_id)`, [req.user.id, customerId, new Date().toISOString()]);
             }
             const session = await stripe.checkout.sessions.create({
                 customer: customerId,
@@ -683,18 +700,16 @@ export function createSubscriptionRoutes(db) {
                 message: "No se pudo iniciar el pago con Stripe.",
             });
         }
-    });
+    }));
     // POST /api/subscription/stripe/portal
-    router.post("/subscription/stripe/portal", async (req, res) => {
+    router.post("/subscription/stripe/portal", asyncH(async (req, res) => {
         if (!req.user)
             return res.status(401).json({ error: "No autenticado" });
         const stripe = getStripe();
         if (!stripe)
             return res.status(503).json({ error: "stripe_not_configured" });
-        const row = db
-            .prepare(`SELECT customer_id FROM subscription_customers
-         WHERE user_id = ? AND provider = 'stripe'`)
-            .get(req.user.id);
+        const row = await get(db, `SELECT customer_id FROM subscription_customers
+       WHERE user_id = ? AND provider = 'stripe'`, [req.user.id]);
         if (!row)
             return res.status(404).json({ error: "stripe_customer_not_found" });
         try {
@@ -708,13 +723,13 @@ export function createSubscriptionRoutes(db) {
             console.error("[subscriptions/stripe-portal]", error?.message || error);
             return res.status(502).json({ error: "stripe_portal_failed" });
         }
-    });
+    }));
     // POST /api/subscription/mock/activate (solo con BILLING_MOCK=true)
     const MockActivate = z.object({
         trial: z.boolean().optional().default(true),
         plan: z.string().optional().default("monthly"),
     });
-    router.post("/subscription/mock/activate", (req, res) => {
+    router.post("/subscription/mock/activate", asyncH(async (req, res) => {
         if (!MOCK)
             return res.status(404).json({ error: "Not found" });
         if (!req.user)
@@ -726,7 +741,7 @@ export function createSubscriptionRoutes(db) {
         const trial = parsed.data.trial;
         const trialEnd = new Date(now.getTime() + 2 * DAY_MS);
         const periodEnd = new Date(now.getTime() + 30 * DAY_MS);
-        upsertSubscription(db, {
+        await upsertSubscription(db, {
             userId: req.user.id,
             provider: "mock",
             providerSubscriptionId: `mock-${req.user.id}-${parsed.data.plan}`,
@@ -742,22 +757,24 @@ export function createSubscriptionRoutes(db) {
         });
         return res.json({
             ok: true,
-            entitlement: getEntitlement(db, req.user.id, req.user.role),
+            entitlement: await getEntitlement(db, req.user.id, req.user.role),
         });
-    });
-    router.post("/subscription/mock/reset", (req, res) => {
+    }));
+    router.post("/subscription/mock/reset", asyncH(async (req, res) => {
         if (!MOCK)
             return res.status(404).json({ error: "Not found" });
         if (!req.user)
             return res.status(401).json({ error: "No autenticado" });
-        db.prepare("DELETE FROM subscriptions WHERE user_id = ? AND provider = 'mock'").run(req.user.id);
+        await run(db, "DELETE FROM subscriptions WHERE user_id = ? AND provider = 'mock'", [
+            req.user.id,
+        ]);
         return res.json({
             ok: true,
-            entitlement: getEntitlement(db, req.user.id, req.user.role),
+            entitlement: await getEntitlement(db, req.user.id, req.user.role),
         });
-    });
+    }));
     // POST /api/subscription/google/rtdn (Pub/Sub push)
-    router.post("/subscription/google/rtdn", async (req, res) => {
+    router.post("/subscription/google/rtdn", asyncH(async (req, res) => {
         if (!GOOGLE_RTDN_SECRET) {
             return res.status(503).json({ error: "google_rtdn_not_configured" });
         }
@@ -774,10 +791,8 @@ export function createSubscriptionRoutes(db) {
             if (!notification?.purchaseToken) {
                 return res.status(200).json({ ok: true, ignored: true });
             }
-            const row = db
-                .prepare(`SELECT user_id FROM subscriptions
-           WHERE provider = 'google_play' AND provider_subscription_id = ?`)
-                .get(notification.purchaseToken);
+            const row = await get(db, `SELECT user_id FROM subscriptions
+         WHERE provider = 'google_play' AND provider_subscription_id = ?`, [notification.purchaseToken]);
             if (row?.user_id) {
                 await importGoogleSubscription(db, row.user_id, notification.purchaseToken, notification.subscriptionId);
             }
@@ -789,9 +804,9 @@ export function createSubscriptionRoutes(db) {
             // que no podemos procesar; queda registrado en logs.
             return res.json({ ok: false });
         }
-    });
+    }));
     // POST /api/webhooks/stripe (raw body capturado en express.json)
-    router.post("/webhooks/stripe", async (req, res) => {
+    router.post("/webhooks/stripe", asyncH(async (req, res) => {
         const stripe = getStripe();
         if (!stripe || !STRIPE_WEBHOOK_SECRET) {
             return res.status(503).json({ error: "stripe_webhook_not_configured" });
@@ -818,6 +833,6 @@ export function createSubscriptionRoutes(db) {
             console.error("[subscriptions/stripe-webhook]", error?.message || error);
             return res.status(500).json({ error: "webhook_processing_failed" });
         }
-    });
+    }));
     return router;
 }

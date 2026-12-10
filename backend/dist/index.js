@@ -3,7 +3,7 @@
 import "./env.js";
 import express from "express";
 import cors from "cors";
-import Database from "better-sqlite3";
+import fs from "fs";
 import { z } from "zod";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -11,6 +11,8 @@ import multer from "multer";
 import * as XLSX from "xlsx";
 import axios from "axios";
 import dotenv from "dotenv";
+import { createDb, ensureCoreSchema, exec, get, all, run, waitForDb, withTransaction, } from "./db.js";
+import { asyncH } from "./async-handler.js";
 import { authMiddleware, requireRole } from "./auth/middleware.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { ensureProgressSchema, createProgressRoutes } from "./progress.js";
@@ -26,93 +28,25 @@ import { sendLessonPdf } from "./exports/lesson-pdf.js";
 dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-// DB path con soporte para Docker y local
-const DATA_PATH = process.env.DATA_PATH || path.resolve(__dirname, "..", "data");
-const dbPath = path.join(DATA_PATH, "words.sqlite");
-console.log(`[INFO] Database path: ${dbPath}`);
-console.log(`[INFO] DATA_PATH: ${DATA_PATH}`);
+// Conexión MySQL (configurada con las variables MYSQL_*).
+const db = createDb();
+console.log(`[INFO] MySQL: ${process.env.MYSQL_HOST || "127.0.0.1"}:${process.env.MYSQL_PORT || 3306}/${process.env.MYSQL_DATABASE || "jp_flashcards"}`);
+try {
+    await waitForDb(db);
+    await ensureCoreSchema(db);
+    console.log("[INFO] Database connected successfully");
+}
+catch (error) {
+    console.error("[ERROR] Failed to initialize database:", error);
+    process.exit(1);
+}
 // Directorio de lecciones .html (soporte para Docker y local)
 const LESSONS_PATH = process.env.LESSONS_PATH || path.resolve(__dirname, "..", "..", "html");
 console.log(`[INFO] Lessons path: ${LESSONS_PATH}`);
-// Asegurar que el directorio de datos existe
-import fs from "fs";
-if (!fs.existsSync(DATA_PATH)) {
-    console.log(`[INFO] Creating data directory: ${DATA_PATH}`);
-    fs.mkdirSync(DATA_PATH, { recursive: true });
-}
-let db;
-try {
-    db = new Database(dbPath);
-    console.log('[INFO] Database connected successfully');
-}
-catch (error) {
-    console.error('[ERROR] Failed to initialize database:', error);
-    process.exit(1);
-}
-// Ensure table exists
-db.exec(`
-CREATE TABLE IF NOT EXISTS words (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  kanji TEXT NOT NULL,
-  romaji TEXT,
-  translation TEXT NOT NULL
-);
-`);
-db.exec(`
-CREATE UNIQUE INDEX IF NOT EXISTS idx_words_kanji_romaji
-ON words (kanji, romaji);
-`);
-// Crear tabla para kanji exclusivo
-db.exec(`
-CREATE TABLE IF NOT EXISTS kanji (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  kanji TEXT NOT NULL,
-  onyomi TEXT,
-  kunyomi TEXT,
-  translation TEXT NOT NULL
-);
-`);
-db.exec(`
-CREATE UNIQUE INDEX IF NOT EXISTS idx_kanji_kanji
-ON kanji (kanji);
-`);
-// Crear tabla para historial de chat
-db.exec(`
-CREATE TABLE IF NOT EXISTS chat_sessions (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  topic TEXT NOT NULL,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-`);
-db.exec(`
-CREATE TABLE IF NOT EXISTS chat_messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id INTEGER NOT NULL,
-  role TEXT NOT NULL,
-  content TEXT NOT NULL,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
-);
-`);
-// Crear tabla para usuarios
-db.exec(`
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  username TEXT NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK(role IN ('USER', 'ADMIN')),
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-`);
-db.exec(`
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username
-ON users(username);
-`);
 // Progreso por usuario (SRS, estadísticas y lecciones).
-ensureProgressSchema(db);
+await ensureProgressSchema(db);
 // Suscripciones, prueba legacy y control de acceso.
-ensureSubscriptionSchema(db);
+await ensureSubscriptionSchema(db);
 // Configuración de zAI GLM
 const ZAI_API_KEY = process.env.ZAI_API_KEY || "";
 const ZAI_MODEL = process.env.ZAI_MODEL || "glm-4-flash";
@@ -561,10 +495,26 @@ app.use(express.json({
 }));
 // Auth middleware (must be after express.json and before routes)
 app.use(authMiddleware);
-// Healthcheck endpoint - siempre devuelve 200
-app.get("/health", (req, res) => {
-    res.json({ status: "ok" });
-});
+// Healthcheck endpoint - 200 si la BD responde y 503 si no, para que los
+// healthchecks/healthchecks de compose y Coolify detecten un backend sin MySQL
+// (sonda cacheada 5 s para no martillear MySQL).
+let lastDbCheck = { at: 0, ok: true };
+app.get("/health", asyncH(async (req, res) => {
+    const now = Date.now();
+    if (now - lastDbCheck.at > 5000) {
+        try {
+            await get(db, "SELECT 1");
+            lastDbCheck = { at: now, ok: true };
+        }
+        catch {
+            lastDbCheck = { at: now, ok: false };
+        }
+    }
+    if (!lastDbCheck.ok) {
+        return res.status(503).json({ status: "degraded", db: false });
+    }
+    res.json({ status: "ok", db: lastDbCheck.ok });
+}));
 // Auth routes
 app.use("/api/auth", createAuthRoutes(db));
 // Estado de suscripción, verificación de Google Play, Stripe y webhooks.
@@ -629,14 +579,14 @@ function rowToKanji(row) {
     };
 }
 // GET /api/random
-app.get("/api/random", (req, res) => {
-    const row = db.prepare("SELECT * FROM words ORDER BY RANDOM() LIMIT 1").get();
+app.get("/api/random", asyncH(async (req, res) => {
+    const row = await get(db, "SELECT * FROM words ORDER BY RAND() LIMIT 1");
     if (!row)
         return res.status(404).json({ error: "No words found" });
     return res.json(rowToWord(row));
-});
+}));
 // GET /api/words?search=&page=1&pageSize=20
-app.get("/api/words", (req, res) => {
+app.get("/api/words", asyncH(async (req, res) => {
     const search = req.query.search?.trim() ?? "";
     const page = Math.max(parseInt(req.query.page || "1", 10), 1);
     const pageSize = Math.min(Math.max(parseInt(req.query.pageSize || "20", 10), 1), 100);
@@ -648,31 +598,24 @@ app.get("/api/words", (req, res) => {
         const like = `%${search}%`;
         params = [like, like, like];
     }
-    const totalRow = db
-        .prepare(`SELECT COUNT(*) as cnt FROM words ${where}`)
-        .get(...params);
-    const total = totalRow.cnt;
-    const rows = db
-        .prepare(`SELECT * FROM words ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
-        .all(...params, pageSize, offset);
+    const totalRow = await get(db, `SELECT COUNT(*) as cnt FROM words ${where}`, params);
+    const total = totalRow?.cnt;
+    const rows = await all(db, `SELECT * FROM words ${where} ORDER BY id DESC LIMIT ${pageSize} OFFSET ${offset}`, params);
     const items = rows.map(rowToWord);
     res.json({ items, total, page, pageSize });
-});
+}));
 // POST /api/words
-app.post("/api/words", (req, res) => {
+app.post("/api/words", asyncH(async (req, res) => {
     const parsed = WordCreate.safeParse(req.body);
     if (!parsed.success)
         return res.status(400).json({ error: parsed.error.flatten() });
     const { kanji, romaji, translation } = parsed.data;
-    const stmt = db.prepare("INSERT INTO words (kanji, romaji, translation) VALUES (?, ?, ?)");
-    const info = stmt.run(kanji, romaji ?? "", translation);
-    const row = db
-        .prepare("SELECT * FROM words WHERE id = ?")
-        .get(info.lastInsertRowid);
+    const info = await run(db, "INSERT INTO words (kanji, romaji, translation) VALUES (?, ?, ?)", [kanji, romaji ?? "", translation]);
+    const row = await get(db, "SELECT * FROM words WHERE id = ?", [info.lastInsertRowid]);
     res.status(201).json(rowToWord(row));
-});
+}));
 // PUT /api/words/:id
-app.put("/api/words/:id", (req, res) => {
+app.put("/api/words/:id", asyncH(async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isFinite(id))
         return res.status(400).json({ error: "Invalid id" });
@@ -680,33 +623,35 @@ app.put("/api/words/:id", (req, res) => {
     if (!parsed.success)
         return res.status(400).json({ error: parsed.error.flatten() });
     const { kanji, romaji, translation } = parsed.data;
-    const stmt = db.prepare("UPDATE words SET kanji=?, romaji=?, translation=? WHERE id=?");
-    const info = stmt.run(kanji, romaji ?? "", translation, id);
-    if (info.changes === 0)
+    // Se comprueba existencia aparte: sin CLIENT_FOUND_ROWS, un UPDATE que no
+    // cambia valores reporta affectedRows 0 y no sirve para detectar el 404.
+    const existing = await get(db, "SELECT id FROM words WHERE id = ?", [id]);
+    if (!existing)
         return res.status(404).json({ error: "Not found" });
-    const row = db.prepare("SELECT * FROM words WHERE id = ?").get(id);
+    await run(db, "UPDATE words SET kanji=?, romaji=?, translation=? WHERE id=?", [kanji, romaji ?? "", translation, id]);
+    const row = await get(db, "SELECT * FROM words WHERE id = ?", [id]);
     res.json(rowToWord(row));
-});
+}));
 // DELETE /api/words/:id
-app.delete("/api/words/:id", (req, res) => {
+app.delete("/api/words/:id", asyncH(async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isFinite(id))
         return res.status(400).json({ error: "Invalid id" });
-    const info = db.prepare("DELETE FROM words WHERE id=?").run(id);
+    const info = await run(db, "DELETE FROM words WHERE id=?", [id]);
     if (info.changes === 0)
         return res.status(404).json({ error: "Not found" });
     res.json({ ok: true });
-});
+}));
 // ============ KANJI ENDPOINTS ============
 // GET /api/kanji/random
-app.get("/api/kanji/random", (req, res) => {
-    const row = db.prepare("SELECT * FROM kanji ORDER BY RANDOM() LIMIT 1").get();
+app.get("/api/kanji/random", asyncH(async (req, res) => {
+    const row = await get(db, "SELECT * FROM kanji ORDER BY RAND() LIMIT 1");
     if (!row)
         return res.status(404).json({ error: "No kanji found" });
     return res.json(rowToKanji(row));
-});
+}));
 // GET /api/kanji?search=&page=1&pageSize=20
-app.get("/api/kanji", (req, res) => {
+app.get("/api/kanji", asyncH(async (req, res) => {
     const search = req.query.search?.trim() ?? "";
     const page = Math.max(parseInt(req.query.page || "1", 10), 1);
     const pageSize = Math.min(Math.max(parseInt(req.query.pageSize || "20", 10), 1), 100);
@@ -718,31 +663,24 @@ app.get("/api/kanji", (req, res) => {
         const like = `%${search}%`;
         params = [like, like, like, like];
     }
-    const totalRow = db
-        .prepare(`SELECT COUNT(*) as cnt FROM kanji ${where}`)
-        .get(...params);
-    const total = totalRow.cnt;
-    const rows = db
-        .prepare(`SELECT * FROM kanji ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
-        .all(...params, pageSize, offset);
+    const totalRow = await get(db, `SELECT COUNT(*) as cnt FROM kanji ${where}`, params);
+    const total = totalRow?.cnt;
+    const rows = await all(db, `SELECT * FROM kanji ${where} ORDER BY id DESC LIMIT ${pageSize} OFFSET ${offset}`, params);
     const items = rows.map(rowToKanji);
     res.json({ items, total, page, pageSize });
-});
+}));
 // POST /api/kanji
-app.post("/api/kanji", (req, res) => {
+app.post("/api/kanji", asyncH(async (req, res) => {
     const parsed = KanjiCreate.safeParse(req.body);
     if (!parsed.success)
         return res.status(400).json({ error: parsed.error.flatten() });
     const { kanji, onyomi, kunyomi, translation } = parsed.data;
-    const stmt = db.prepare("INSERT INTO kanji (kanji, onyomi, kunyomi, translation) VALUES (?, ?, ?, ?)");
-    const info = stmt.run(kanji, onyomi ?? "", kunyomi ?? "", translation);
-    const row = db
-        .prepare("SELECT * FROM kanji WHERE id = ?")
-        .get(info.lastInsertRowid);
+    const info = await run(db, "INSERT INTO kanji (kanji, onyomi, kunyomi, translation) VALUES (?, ?, ?, ?)", [kanji, onyomi ?? "", kunyomi ?? "", translation]);
+    const row = await get(db, "SELECT * FROM kanji WHERE id = ?", [info.lastInsertRowid]);
     res.status(201).json(rowToKanji(row));
-});
+}));
 // PUT /api/kanji/:id
-app.put("/api/kanji/:id", (req, res) => {
+app.put("/api/kanji/:id", asyncH(async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isFinite(id))
         return res.status(400).json({ error: "Invalid id" });
@@ -750,39 +688,36 @@ app.put("/api/kanji/:id", (req, res) => {
     if (!parsed.success)
         return res.status(400).json({ error: parsed.error.flatten() });
     const { kanji, onyomi, kunyomi, translation } = parsed.data;
-    const stmt = db.prepare("UPDATE kanji SET kanji=?, onyomi=?, kunyomi=?, translation=? WHERE id=?");
-    const info = stmt.run(kanji, onyomi ?? "", kunyomi ?? "", translation, id);
-    if (info.changes === 0)
+    const existing = await get(db, "SELECT id FROM kanji WHERE id = ?", [id]);
+    if (!existing)
         return res.status(404).json({ error: "Not found" });
-    const row = db.prepare("SELECT * FROM kanji WHERE id = ?").get(id);
+    await run(db, "UPDATE kanji SET kanji=?, onyomi=?, kunyomi=?, translation=? WHERE id=?", [kanji, onyomi ?? "", kunyomi ?? "", translation, id]);
+    const row = await get(db, "SELECT * FROM kanji WHERE id = ?", [id]);
     res.json(rowToKanji(row));
-});
+}));
 // DELETE /api/kanji/:id
-app.delete("/api/kanji/:id", (req, res) => {
+app.delete("/api/kanji/:id", asyncH(async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isFinite(id))
         return res.status(400).json({ error: "Invalid id" });
-    const info = db.prepare("DELETE FROM kanji WHERE id=?").run(id);
+    const info = await run(db, "DELETE FROM kanji WHERE id=?", [id]);
     if (info.changes === 0)
         return res.status(404).json({ error: "Not found" });
     res.json({ ok: true });
-});
+}));
 // DELETE /api/kanji  -> elimina TODOS los kanji
-app.delete("/api/kanji", requireRole('ADMIN'), (req, res) => {
-    const info = db.prepare("DELETE FROM kanji").run();
+app.delete("/api/kanji", requireRole('ADMIN'), asyncH(async (req, res) => {
+    const info = await run(db, "DELETE FROM kanji");
+    // Resetea el contador AUTO_INCREMENT (InnoDB no lo reinicia solo al vaciar).
     try {
-        db.exec("DELETE FROM sqlite_sequence WHERE name='kanji'");
-    }
-    catch { }
-    try {
-        db.exec("VACUUM");
+        await exec(db, "ALTER TABLE kanji AUTO_INCREMENT = 1");
     }
     catch { }
     res.json({ deleted: info.changes });
-});
+}));
 // ============ EXPORT PDF ENDPOINTS ============
 // GET /api/export/words.pdf?search= → PDF con todas las palabras (id ASC)
-app.get("/api/export/words.pdf", requireRole("ADMIN"), (req, res) => {
+app.get("/api/export/words.pdf", requireRole("ADMIN"), asyncH(async (req, res) => {
     try {
         const search = req.query.search?.trim() ?? "";
         let where = "";
@@ -792,9 +727,7 @@ app.get("/api/export/words.pdf", requireRole("ADMIN"), (req, res) => {
             const like = `%${search}%`;
             params = [like, like, like];
         }
-        const rows = db
-            .prepare(`SELECT * FROM words ${where} ORDER BY id ASC`)
-            .all(...params);
+        const rows = await all(db, `SELECT * FROM words ${where} ORDER BY id ASC`, params);
         sendTablePdf(res, "vocabulario.pdf", {
             title: `Listado de vocabulario${search ? ` — búsqueda: ${search}` : ""}`,
             headers: ["Kanji", "Romaji", "Traducción"],
@@ -807,9 +740,9 @@ app.get("/api/export/words.pdf", requireRole("ADMIN"), (req, res) => {
         console.error("[export/words.pdf]", err);
         res.status(500).json({ error: "Error generando el PDF" });
     }
-});
+}));
 // GET /api/export/kanji.pdf?search= → PDF con todos los kanji (id ASC)
-app.get("/api/export/kanji.pdf", requireRole("ADMIN"), (req, res) => {
+app.get("/api/export/kanji.pdf", requireRole("ADMIN"), asyncH(async (req, res) => {
     try {
         const search = req.query.search?.trim() ?? "";
         let where = "";
@@ -819,9 +752,7 @@ app.get("/api/export/kanji.pdf", requireRole("ADMIN"), (req, res) => {
             const like = `%${search}%`;
             params = [like, like, like, like];
         }
-        const rows = db
-            .prepare(`SELECT * FROM kanji ${where} ORDER BY id ASC`)
-            .all(...params);
+        const rows = await all(db, `SELECT * FROM kanji ${where} ORDER BY id ASC`, params);
         sendTablePdf(res, "kanji.pdf", {
             title: `Listado de kanji${search ? ` — búsqueda: ${search}` : ""}`,
             headers: ["Kanji", "Onyomi", "Kunyomi", "Traducción"],
@@ -839,9 +770,9 @@ app.get("/api/export/kanji.pdf", requireRole("ADMIN"), (req, res) => {
         console.error("[export/kanji.pdf]", err);
         res.status(500).json({ error: "Error generando el PDF" });
     }
-});
+}));
 // GET /api/export/words.apkg?search= → mazo Anki con todas las palabras
-app.get("/api/export/words.apkg", requireRole("ADMIN"), async (req, res) => {
+app.get("/api/export/words.apkg", requireRole("ADMIN"), asyncH(async (req, res) => {
     try {
         const search = req.query.search?.trim() ?? "";
         let where = "";
@@ -851,9 +782,7 @@ app.get("/api/export/words.apkg", requireRole("ADMIN"), async (req, res) => {
             const like = `%${search}%`;
             params = [like, like, like];
         }
-        const rows = db
-            .prepare(`SELECT * FROM words ${where} ORDER BY id ASC`)
-            .all(...params);
+        const rows = await all(db, `SELECT * FROM words ${where} ORDER BY id ASC`, params);
         await sendAnkiDeck(res, "vocabulario.apkg", {
             deckName: "JP Flashcards::Vocabulario",
             modelName: "Vocabulario JP",
@@ -872,9 +801,9 @@ app.get("/api/export/words.apkg", requireRole("ADMIN"), async (req, res) => {
         if (!res.headersSent)
             res.status(500).json({ error: "Error generando el mazo Anki" });
     }
-});
+}));
 // GET /api/export/kanji.apkg?search= → mazo Anki con todos los kanji
-app.get("/api/export/kanji.apkg", requireRole("ADMIN"), async (req, res) => {
+app.get("/api/export/kanji.apkg", requireRole("ADMIN"), asyncH(async (req, res) => {
     try {
         const search = req.query.search?.trim() ?? "";
         let where = "";
@@ -884,9 +813,7 @@ app.get("/api/export/kanji.apkg", requireRole("ADMIN"), async (req, res) => {
             const like = `%${search}%`;
             params = [like, like, like, like];
         }
-        const rows = db
-            .prepare(`SELECT * FROM kanji ${where} ORDER BY id ASC`)
-            .all(...params);
+        const rows = await all(db, `SELECT * FROM kanji ${where} ORDER BY id ASC`, params);
         await sendAnkiDeck(res, "kanji.apkg", {
             deckName: "JP Flashcards::Kanji",
             modelName: "Kanji JP",
@@ -905,13 +832,12 @@ app.get("/api/export/kanji.apkg", requireRole("ADMIN"), async (req, res) => {
         if (!res.headersSent)
             res.status(500).json({ error: "Error generando el mazo Anki" });
     }
-});
+}));
 // ============ QUIZ ENDPOINTS ============
 // GET /api/quiz/matching - Obtener palabras para quiz de unir
-app.get("/api/quiz/matching", (req, res) => {
+app.get("/api/quiz/matching", asyncH(async (req, res) => {
     // Filtrar palabras que no tienen español en el romaji
-    const words = db
-        .prepare(`
+    const words = await all(db, `
     SELECT * FROM words
     WHERE romaji NOT LIKE '%ción%'
     AND romaji NOT LIKE '%dad%'
@@ -919,55 +845,46 @@ app.get("/api/quiz/matching", (req, res) => {
     AND romaji NOT LIKE '%ar %'
     AND romaji NOT LIKE '%er %'
     AND romaji NOT LIKE '%ir %'
-    AND romaji NOT GLOB '*[áéíóúñÁÉÍÓÚÑ]*'
-    ORDER BY RANDOM()
+    AND romaji NOT REGEXP _utf8mb4'[áéíóúñÁÉÍÓÚÑ]' COLLATE utf8mb4_bin
+    ORDER BY RAND()
     LIMIT 5
-  `)
-        .all();
+  `);
     if (words.length < 5) {
         // Si no hay suficientes palabras filtradas, obtener cualquiera
-        const allWords = db
-            .prepare("SELECT * FROM words ORDER BY RANDOM() LIMIT 5")
-            .all();
+        const allWords = await all(db, "SELECT * FROM words ORDER BY RAND() LIMIT 5");
         return res.json(allWords.map(rowToWord));
     }
     res.json(words.map(rowToWord));
-});
+}));
 // GET /api/quiz/translation - Obtener una palabra para quiz de traducción
-app.get("/api/quiz/translation", (req, res) => {
+app.get("/api/quiz/translation", asyncH(async (req, res) => {
     const mode = req.query.mode || "jp-to-es"; // 'jp-to-es' o 'es-to-jp'
     // Obtener una palabra aleatoria (filtrada)
-    const word = db
-        .prepare(`
+    const word = await get(db, `
     SELECT * FROM words
     WHERE romaji NOT LIKE '%ción%'
-    AND romaji NOT GLOB '*[áéíóúñÁÉÍÓÚÑ]*'
-    ORDER BY RANDOM()
+    AND romaji NOT REGEXP _utf8mb4'[áéíóúñÁÉÍÓÚÑ]' COLLATE utf8mb4_bin
+    ORDER BY RAND()
     LIMIT 1
-  `)
-        .get();
+  `);
     if (!word) {
-        const anyWord = db
-            .prepare("SELECT * FROM words ORDER BY RANDOM() LIMIT 1")
-            .get();
-        return res.json({ word: rowToWord(anyWord), mode });
+        const anyWord = await get(db, "SELECT * FROM words ORDER BY RAND() LIMIT 1");
+        return res.json({ word: anyWord ? rowToWord(anyWord) : null, mode });
     }
     res.json({ word: rowToWord(word), mode });
-});
+}));
 // GET /api/quiz/fill-romaji - Obtener palabra para completar romaji
-app.get("/api/quiz/fill-romaji", (req, res) => {
+app.get("/api/quiz/fill-romaji", asyncH(async (req, res) => {
     // Solo palabras con romaji válido y de al menos 3 caracteres
-    const word = db
-        .prepare(`
+    const word = await get(db, `
     SELECT * FROM words
     WHERE romaji != ''
-    AND LENGTH(romaji) >= 3
+    AND CHAR_LENGTH(romaji) >= 3
     AND romaji NOT LIKE '%ción%'
-    AND romaji NOT GLOB '*[áéíóúñÁÉÍÓÚÑ]*'
-    ORDER BY RANDOM()
+    AND romaji NOT REGEXP _utf8mb4'[áéíóúñÁÉÍÓÚÑ]' COLLATE utf8mb4_bin
+    ORDER BY RAND()
     LIMIT 1
-  `)
-        .get();
+  `);
     if (!word) {
         return res.status(404).json({ error: "No suitable words found" });
     }
@@ -991,11 +908,11 @@ app.get("/api/quiz/fill-romaji", (req, res) => {
         maskedRomaji: maskedRomaji.join(""),
         positions: Array.from(positions),
     });
-});
+}));
 // POST /api/quiz/check - Verificar respuesta de quiz
-app.post("/api/quiz/check", (req, res) => {
+app.post("/api/quiz/check", asyncH(async (req, res) => {
     const { wordId, answer, type } = req.body;
-    const row = db.prepare("SELECT * FROM words WHERE id = ?").get(wordId);
+    const row = await get(db, "SELECT * FROM words WHERE id = ?", [wordId]);
     if (!row) {
         return res.status(404).json({ error: "Word not found" });
     }
@@ -1022,43 +939,39 @@ app.post("/api/quiz/check", (req, res) => {
             return res.status(400).json({ error: "Invalid quiz type" });
     }
     res.json({ isCorrect, correctAnswer });
-});
+}));
 // GET /api/quiz/stats - Obtener estadísticas de quiz (opcional)
-app.get("/api/quiz/stats", (req, res) => {
+app.get("/api/quiz/stats", asyncH(async (req, res) => {
     // Por ahora solo devolvemos el total de palabras disponibles
-    const total = db.prepare("SELECT COUNT(*) as count FROM words").get();
-    const filtered = db
-        .prepare(`
+    const total = await get(db, "SELECT COUNT(*) as count FROM words");
+    const filtered = await get(db, `
     SELECT COUNT(*) as count FROM words
-    WHERE romaji NOT GLOB '*[áéíóúñÁÉÍÓÚÑ]*'
-  `)
-        .get();
+    WHERE romaji NOT REGEXP _utf8mb4'[áéíóúñÁÉÍÓÚÑ]' COLLATE utf8mb4_bin
+  `);
     res.json({
-        totalWords: total.count,
-        validWords: filtered.count,
+        totalWords: total?.count,
+        validWords: filtered?.count,
     });
-});
+}));
 // ============ QUIZ: DIBUJAR KANJI (validación por visión IA, GLM-4V) ============
 // Máxima longitud de kanji jugable: dibujar palabras más largas a mano es inviable.
 const DRAW_MAX_KANJI_LEN = 4;
 // GET /api/quiz/draw - palabra aleatoria para el quiz de dibujo (sin revelar el kanji)
-app.get("/api/quiz/draw", (req, res) => {
-    const word = db
-        .prepare(`
+app.get("/api/quiz/draw", asyncH(async (req, res) => {
+    const word = await get(db, `
     SELECT * FROM words
-    WHERE LENGTH(kanji) <= ?
-    AND LENGTH(kanji) >= 1
+    WHERE CHAR_LENGTH(kanji) <= ?
+    AND CHAR_LENGTH(kanji) >= 1
     AND (romaji != '' OR translation != '')
-    ORDER BY RANDOM()
+    ORDER BY RAND()
     LIMIT 1
-  `)
-        .get(DRAW_MAX_KANJI_LEN);
+  `, [DRAW_MAX_KANJI_LEN]);
     if (!word) {
         return res.status(404).json({ error: "No suitable words found" });
     }
     // IMPORTANTE: no devolvemos kanji; el cliente no debe ver la respuesta.
     res.json({ id: word.id, romaji: word.romaji ?? "", translation: word.translation });
-});
+}));
 // GET /api/quiz/draw/status - ¿hay modelo de visión configurado?
 app.get("/api/quiz/draw/status", (req, res) => {
     res.json({ available: !!ZAI_API_KEY, model: ZAI_API_KEY ? ZAI_VISION_MODEL : null });
@@ -1068,7 +981,7 @@ const DrawCheckBody = z.object({
     wordId: z.number().int().positive(),
     image: z.string().min(100), // data URL del canvas: "data:image/png;base64,..."
 });
-app.post("/api/quiz/draw-check", async (req, res) => {
+app.post("/api/quiz/draw-check", asyncH(async (req, res) => {
     if (!ZAI_API_KEY) {
         return res.status(503).json({ error: "La validación por visión IA no está configurada (falta ZAI_API_KEY)" });
     }
@@ -1080,7 +993,7 @@ app.post("/api/quiz/draw-check", async (req, res) => {
     if (!/^data:image\/(png|jpeg);base64,/.test(image)) {
         return res.status(400).json({ error: "La imagen debe ser un data URL PNG/JPEG en base64" });
     }
-    const row = db.prepare("SELECT * FROM words WHERE id = ?").get(wordId);
+    const row = await get(db, "SELECT * FROM words WHERE id = ?", [wordId]);
     if (!row) {
         return res.status(404).json({ error: "Word not found" });
     }
@@ -1134,9 +1047,9 @@ app.post("/api/quiz/draw-check", async (req, res) => {
             error: `No se pudo validar el dibujo con el modelo de visión (${detail})`,
         });
     }
-});
+}));
 // POST /api/import (multipart/form-data)  field: file (xlsx)
-app.post("/api/import", upload.single("file"), requireRole('ADMIN'), (req, res) => {
+app.post("/api/import", upload.single("file"), requireRole('ADMIN'), asyncH(async (req, res) => {
     try {
         if (!req.file) {
             return res.status(400).json({ error: "Falta el archivo 'file' (.xlsx)" });
@@ -1158,13 +1071,13 @@ app.post("/api/import", upload.single("file"), requireRole('ADMIN'), (req, res) 
             return found ? String(obj[found]) : "";
         };
         // transacción + sentencias preparadas
-        const insertStmt = db.prepare(`INSERT INTO words (kanji, romaji, translation) VALUES (?, ?, ?)
-       ON CONFLICT(kanji, romaji) DO UPDATE SET translation=excluded.translation`);
-        let inserted = 0, updated = 0, skipped = 0;
+        const insertSql = `INSERT INTO words (kanji, romaji, translation) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE translation = VALUES(translation)`;
+        let inserted = 0, updated = 0, unchanged = 0, skipped = 0;
         const errors = [];
-        const tx = db.transaction((items) => {
-            for (let i = 0; i < items.length; i++) {
-                const r = items[i];
+        await withTransaction(db, async (tx) => {
+            for (let i = 0; i < rows.length; i++) {
+                const r = rows[i];
                 const kanji = key(r, ["japanese", "kanji", "word"]).trim();
                 const romaji = key(r, [
                     "pronounciation",
@@ -1182,12 +1095,15 @@ app.post("/api/import", upload.single("file"), requireRole('ADMIN'), (req, res) 
                     continue;
                 }
                 try {
-                    const info = insertStmt.run(kanji, romaji, translation);
-                    // better-sqlite3: info.changes === 1 ⇒ insert, === 0 ⇒ update (por upsert)
+                    const info = await tx.run(insertSql, [kanji, romaji, translation]);
+                    // mysql2 + ON DUPLICATE KEY UPDATE: affectedRows 1 ⇒ insert,
+                    // 2 ⇒ update y 0 ⇒ la fila ya estaba igual (sin cambios).
                     if (info.changes === 1)
                         inserted++;
-                    else
+                    else if (info.changes === 2)
                         updated++;
+                    else
+                        unchanged++;
                 }
                 catch (e) {
                     errors.push({
@@ -1197,12 +1113,12 @@ app.post("/api/import", upload.single("file"), requireRole('ADMIN'), (req, res) 
                 }
             }
         });
-        tx(rows);
         return res.json({
             sheet: sheetName,
             totalRows: rows.length,
             inserted,
             updated,
+            unchanged,
             skipped,
             errors,
         });
@@ -1213,7 +1129,7 @@ app.post("/api/import", upload.single("file"), requireRole('ADMIN'), (req, res) 
             .status(500)
             .json({ error: "Error procesando el Excel", details: err?.message });
     }
-});
+}));
 // ============ IMPORT POR OCR (microservicio OCR + Ollama) ============
 // POST /api/import/ocr (multipart/form-data, campo "file": imagen o PDF)
 // Extrae el texto de la imagen vía OCR y lo estructuriza en palabras
@@ -1298,41 +1214,37 @@ const OcrSaveBody = z.object({
         translation: z.string().min(1),
     })).min(1),
 });
-app.post("/api/import/ocr/save", requireRole("ADMIN"), (req, res) => {
+app.post("/api/import/ocr/save", requireRole("ADMIN"), asyncH(async (req, res) => {
     const parsed = OcrSaveBody.safeParse(req.body);
     if (!parsed.success)
         return res.status(400).json({ error: parsed.error.flatten() });
-    const insertStmt = db.prepare(`INSERT INTO words (kanji, romaji, translation) VALUES (?, ?, ?)
-     ON CONFLICT(kanji, romaji) DO UPDATE SET translation=excluded.translation`);
-    let inserted = 0, updated = 0;
-    const tx = db.transaction((items) => {
-        for (const item of items) {
-            const info = insertStmt.run(item.kanji, item.romaji ?? "", item.translation);
+    const insertSql = `INSERT INTO words (kanji, romaji, translation) VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE translation = VALUES(translation)`;
+    let inserted = 0, updated = 0, unchanged = 0;
+    await withTransaction(db, async (tx) => {
+        for (const item of parsed.data.items) {
+            const info = await tx.run(insertSql, [item.kanji, item.romaji ?? "", item.translation]);
             if (info.changes === 1)
                 inserted++;
-            else
+            else if (info.changes === 2)
                 updated++;
+            else
+                unchanged++;
         }
     });
-    tx(parsed.data.items);
-    res.json({ inserted, updated, total: parsed.data.items.length });
-});
+    res.json({ inserted, updated, unchanged, total: parsed.data.items.length });
+}));
 // DELETE /api/words  -> elimina TODAS las filas
-app.delete("/api/words", requireRole('ADMIN'), (req, res) => {
+app.delete("/api/words", requireRole('ADMIN'), asyncH(async (req, res) => {
     // borra todo
-    const info = db.prepare("DELETE FROM words").run();
-    // opcional: resetea autoincrement
+    const info = await run(db, "DELETE FROM words");
+    // Resetea el contador AUTO_INCREMENT (InnoDB no lo reinicia solo al vaciar).
     try {
-        db.exec("DELETE FROM sqlite_sequence WHERE name='words'");
-    }
-    catch { }
-    // opcional: compacta el fichero
-    try {
-        db.exec("VACUUM");
+        await exec(db, "ALTER TABLE words AUTO_INCREMENT = 1");
     }
     catch { }
     res.json({ deleted: info.changes });
-});
+}));
 // ============ LECCIONES (ficheros .html en LESSONS_PATH) ============
 const LessonCreate = z.object({
     title: z.string().min(1).max(200),
@@ -1662,38 +1574,35 @@ app.get("/api/diagnostics", requireRole("ADMIN"), async (req, res) => {
     res.json(checks);
 });
 // GET /api/chat/sessions - Obtener todas las sesiones de chat
-app.get("/api/chat/sessions", (req, res) => {
-    const sessions = db
-        .prepare(`
+app.get("/api/chat/sessions", asyncH(async (req, res) => {
+    const sessions = await all(db, `
     SELECT s.*, COUNT(m.id) as message_count
     FROM chat_sessions s
     LEFT JOIN chat_messages m ON s.id = m.session_id
     GROUP BY s.id
     ORDER BY s.updated_at DESC
-  `)
-        .all();
+  `);
     res.json(sessions);
-});
+}));
 // POST /api/chat/sessions - Crear nueva sesión
-app.post("/api/chat/sessions", (req, res) => {
+app.post("/api/chat/sessions", asyncH(async (req, res) => {
     const { topic } = req.body;
-    const stmt = db.prepare("INSERT INTO chat_sessions (topic) VALUES (?)");
-    const info = stmt.run(topic || "Chat General");
-    const session = db
-        .prepare("SELECT * FROM chat_sessions WHERE id = ?")
-        .get(info.lastInsertRowid);
+    const info = await run(db, "INSERT INTO chat_sessions (topic) VALUES (?)", [
+        topic || "Chat General",
+    ]);
+    const session = await get(db, "SELECT * FROM chat_sessions WHERE id = ?", [
+        info.lastInsertRowid,
+    ]);
     res.status(201).json(session);
-});
+}));
 // GET /api/chat/sessions/:id/messages - Obtener mensajes de una sesión
-app.get("/api/chat/sessions/:id/messages", (req, res) => {
+app.get("/api/chat/sessions/:id/messages", asyncH(async (req, res) => {
     const sessionId = Number(req.params.id);
-    const messages = db
-        .prepare("SELECT * FROM chat_messages WHERE session_id = ? ORDER BY created_at ASC")
-        .all(sessionId);
+    const messages = await all(db, "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY created_at ASC", [sessionId]);
     res.json(messages);
-});
+}));
 // POST /api/chat/sessions/:id/messages - Enviar mensaje y obtener respuesta
-app.post("/api/chat/sessions/:id/messages", async (req, res) => {
+app.post("/api/chat/sessions/:id/messages", asyncH(async (req, res) => {
     const sessionId = Number(req.params.id);
     const { message, language = "ja" } = req.body;
     // Verificar si hay algún modelo de IA configurado
@@ -1706,16 +1615,11 @@ app.post("/api/chat/sessions/:id/messages", async (req, res) => {
     }
     try {
         // Guardar mensaje del usuario
-        const userStmt = db.prepare("INSERT INTO chat_messages (session_id, role, content) VALUES (?, ?, ?)");
-        userStmt.run(sessionId, "user", message);
+        await run(db, "INSERT INTO chat_messages (session_id, role, content) VALUES (?, ?, ?)", [sessionId, "user", message]);
         // Obtener historial de la conversación
-        const history = db
-            .prepare("SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY created_at ASC")
-            .all(sessionId);
+        const history = await all(db, "SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY created_at ASC", [sessionId]);
         // Obtener palabras aleatorias del vocabulario para contexto
-        const randomWords = db
-            .prepare("SELECT kanji, romaji, translation FROM words ORDER BY RANDOM() LIMIT 10")
-            .all();
+        const randomWords = await all(db, "SELECT kanji, romaji, translation FROM words ORDER BY RAND() LIMIT 10");
         const vocabContext = randomWords
             .map((w) => `${w.kanji} (${w.romaji}): ${w.translation}`)
             .join("\n");
@@ -1743,14 +1647,13 @@ app.post("/api/chat/sessions/:id/messages", async (req, res) => {
         // Llamar al modelo de IA configurado (llama.cpp > Ollama > zAI)
         const assistantMessage = await callLLM(messages);
         // Guardar respuesta del asistente
-        const assistantStmt = db.prepare("INSERT INTO chat_messages (session_id, role, content) VALUES (?, ?, ?)");
-        const info = assistantStmt.run(sessionId, "assistant", assistantMessage);
+        const info = await run(db, "INSERT INTO chat_messages (session_id, role, content) VALUES (?, ?, ?)", [sessionId, "assistant", assistantMessage]);
         // Actualizar timestamp de la sesión
-        db.prepare("UPDATE chat_sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(sessionId);
+        await run(db, "UPDATE chat_sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", [sessionId]);
         // Devolver la respuesta
-        const savedMessage = db
-            .prepare("SELECT * FROM chat_messages WHERE id = ?")
-            .get(info.lastInsertRowid);
+        const savedMessage = await get(db, "SELECT * FROM chat_messages WHERE id = ?", [
+            info.lastInsertRowid,
+        ]);
         res.json(savedMessage);
     }
     catch (error) {
@@ -1760,29 +1663,99 @@ app.post("/api/chat/sessions/:id/messages", async (req, res) => {
             details: error?.message,
         });
     }
-});
+}));
 // DELETE /api/chat/sessions/:id - Eliminar una sesión y sus mensajes
-app.delete("/api/chat/sessions/:id", (req, res) => {
+app.delete("/api/chat/sessions/:id", asyncH(async (req, res) => {
     const sessionId = Number(req.params.id);
-    // Primero eliminar mensajes
-    db.prepare("DELETE FROM chat_messages WHERE session_id = ?").run(sessionId);
-    // Luego eliminar sesión
-    const info = db
-        .prepare("DELETE FROM chat_sessions WHERE id = ?")
-        .run(sessionId);
+    // Mensajes y sesión se borran de forma atómica: si falla el borrado de la
+    // sesión no quedan sus mensajes huérfanos a medias.
+    const info = await withTransaction(db, async (tx) => {
+        await tx.run("DELETE FROM chat_messages WHERE session_id = ?", [sessionId]);
+        return tx.run("DELETE FROM chat_sessions WHERE id = ?", [sessionId]);
+    });
     if (info.changes === 0) {
         return res.status(404).json({ error: "Session not found" });
     }
     res.json({ ok: true });
-});
+}));
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || "0.0.0.0"; // 0.0.0.0 = todas las interfaces
+// Traduce errores habituales de MySQL a códigos HTTP razonables.
+//  -> 409 duplicados/clave ajena, 400 datos inválidos, 503 BD no disponible.
+function httpStatusForDbError(err) {
+    const code = err?.code ?? "";
+    if (code === "ER_DUP_ENTRY" ||
+        code === "ER_DUP_UNIQUE" ||
+        code === "ER_NO_REFERENCED_ROW" ||
+        code === "ER_NO_REFERENCED_ROW_2" ||
+        code === "ER_ROW_IS_REFERENCED" ||
+        code === "ER_ROW_IS_REFERENCED_2") {
+        return 409;
+    }
+    if (code === "ER_BAD_NULL_ERROR" ||
+        code === "ER_DATA_TOO_LONG" ||
+        code === "ER_TRUNCATED_DATA" ||
+        code === "WARN_DATA_TRUNCATED" ||
+        code === "ER_BAD_DATA") {
+        return 400;
+    }
+    if ([
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "ETIMEDOUT",
+        "ENOTFOUND",
+        "EPIPE",
+        "EHOSTUNREACH",
+        "ENETUNREACH",
+        "PROTOCOL_CONNECTION_LOST",
+        "ER_ACCESS_DENIED_ERROR",
+        "ER_BAD_DB_ERROR",
+    ].includes(code)) {
+        return 503;
+    }
+    return null;
+}
+// Middleware global de errores: captura los rechazos de los handlers async
+// (envueltos con asyncH) y cualquier error lanzado en las rutas.
+app.use((err, req, res, _next) => {
+    const status = httpStatusForDbError(err) ?? 500;
+    console.error(`[ERROR] ${req.method} ${req.originalUrl}: ${err?.code ? `[${err.code}] ` : ""}${err?.message || err}`);
+    if (!res.headersSent) {
+        const message = status === 503
+            ? "Base de datos no disponible; inténtalo en unos segundos"
+            : status === 409
+                ? "Registro duplicado"
+                : "Error interno del servidor";
+        res.status(status).json({ error: message });
+    }
+});
 const server = app.listen(PORT, HOST, () => {
     console.log(`Backend listening on http://${HOST}:${PORT}`);
 });
 // La generación de lecciones puede tardar varios minutos (OCR + LLM).
 // El timeout por defecto de Node (5 min) corta la petición antes de terminar.
 server.requestTimeout = 15 * 60 * 1000;
+// Cierre ordenado (SIGTERM de Docker en stop/redeploy, Ctrl+C en local):
+// deja de aceptar peticiones, espera a las activas y cierra el pool de MySQL.
+let shuttingDown = false;
+function shutdown(signal) {
+    if (shuttingDown)
+        return;
+    shuttingDown = true;
+    console.log(`[INFO] ${signal} recibido: cerrando servidor y pool MySQL...`);
+    server.close(() => {
+        db.end()
+            .then(() => process.exit(0))
+            .catch(() => process.exit(0));
+    });
+    // Si alguna petición activa no termina, salimos igualmente tras 10 s.
+    setTimeout(() => {
+        console.warn("[INFO] Cierre forzado tras timeout de gracia (10 s)");
+        process.exit(0);
+    }, 10000).unref();
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
 // Handler global de errores no tratados
 process.on('unhandledRejection', (reason, promise) => {
     console.error('[FATAL] Unhandled Promise Rejection detected!');

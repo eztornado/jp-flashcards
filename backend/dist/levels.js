@@ -1,6 +1,8 @@
 import { Router } from "express";
 import fs from "fs";
 import path from "path";
+import { all } from "./db.js";
+import { asyncH } from "./async-handler.js";
 import { normalizeKana, normalizeTranslation, parseLessonHtml, toRomaji, } from "./lesson-content.js";
 const lessonCache = new Map();
 function listLessonFiles(lessonsPath) {
@@ -45,10 +47,8 @@ function collectLessons(lessonsPath) {
     }
     return out.sort((a, b) => a.chapter - b.chapter || a.order - b.order);
 }
-function buildWordIndex(db) {
-    const rows = db
-        .prepare("SELECT id, kanji, romaji, translation, reading, romaji_latin FROM words")
-        .all();
+async function buildWordIndex(db) {
+    const rows = await all(db, "SELECT id, kanji, romaji, translation, reading, romaji_latin FROM words");
     const byKana = new Map();
     const byTranslation = new Map();
     const push = (map, key, row) => {
@@ -111,10 +111,8 @@ function chapterSubtitle(lessons) {
     }
     return topics.slice(0, 2).join(" · ");
 }
-function userLessonProgress(db, userId) {
-    const rows = db
-        .prepare("SELECT * FROM user_lesson_progress WHERE user_id = ?")
-        .all(userId);
+async function userLessonProgress(db, userId) {
+    const rows = await all(db, "SELECT * FROM user_lesson_progress WHERE user_id = ?", [userId]);
     return new Map(rows.map((row) => [row.lesson_id, row]));
 }
 function lessonSummary(meta, index, progress) {
@@ -144,11 +142,11 @@ function lessonSummary(meta, index, progress) {
 export function createLevelsRoutes(db, lessonsPath) {
     const router = Router();
     // GET /api/levels
-    router.get("/levels", (req, res) => {
+    router.get("/levels", asyncH(async (req, res) => {
         const userId = Number(req.user?.id ?? 0);
         const lessons = collectLessons(lessonsPath);
-        const index = buildWordIndex(db);
-        const progress = userId ? userLessonProgress(db, userId) : new Map();
+        const index = await buildWordIndex(db);
+        const progress = userId ? await userLessonProgress(db, userId) : new Map();
         const byChapter = new Map();
         for (const lesson of lessons) {
             const list = byChapter.get(lesson.chapter);
@@ -192,9 +190,9 @@ export function createLevelsRoutes(db, lessonsPath) {
             };
         });
         res.json({ chapters, totalLessons: lessons.length });
-    });
+    }));
     // GET /api/levels/:chapter
-    router.get("/levels/:chapter", (req, res) => {
+    router.get("/levels/:chapter", asyncH(async (req, res) => {
         const chapter = parseInt(req.params.chapter, 10);
         if (!Number.isFinite(chapter) || chapter < 1) {
             return res.status(400).json({ error: "Capítulo no válido" });
@@ -204,8 +202,8 @@ export function createLevelsRoutes(db, lessonsPath) {
         if (lessons.length === 0) {
             return res.status(404).json({ error: "Capítulo no encontrado" });
         }
-        const index = buildWordIndex(db);
-        const progress = userId ? userLessonProgress(db, userId) : new Map();
+        const index = await buildWordIndex(db);
+        const progress = userId ? await userLessonProgress(db, userId) : new Map();
         const summaries = lessons.map((lesson) => lessonSummary(lesson, index, progress.get(lesson.id)));
         res.json({
             id: chapter,
@@ -216,9 +214,9 @@ export function createLevelsRoutes(db, lessonsPath) {
                 ? Math.round((summaries.filter((lesson) => lesson.completed).length / summaries.length) * 100)
                 : 0,
         });
-    });
+    }));
     // GET /api/lessons/:id/exercises
-    router.get("/lessons/:id/exercises", (req, res) => {
+    router.get("/lessons/:id/exercises", asyncH(async (req, res) => {
         const id = req.params.id;
         if (!/^[A-Za-z0-9_-]+$/.test(id)) {
             return res.status(400).json({ error: "Lección no válida" });
@@ -226,7 +224,7 @@ export function createLevelsRoutes(db, lessonsPath) {
         const parsed = loadParsed(lessonsPath, id);
         if (!parsed)
             return res.status(404).json({ error: "Lección no encontrada" });
-        const index = buildWordIndex(db);
+        const index = await buildWordIndex(db);
         const vocab = parsed.vocab.map((item) => {
             const word = matchWord(index, item.japanese, item.translation);
             return {
@@ -253,10 +251,10 @@ export function createLevelsRoutes(db, lessonsPath) {
             exercises: parsed.exercises,
             html,
         });
-    });
+    }));
     // GET /api/levels/:chapter/practice?limit=20&mode=due
     // Práctica SRS restringida al vocabulario del capítulo.
-    router.get("/levels/:chapter/practice", (req, res) => {
+    router.get("/levels/:chapter/practice", asyncH(async (req, res) => {
         const userId = Number(req.user?.id);
         if (!userId)
             return res.status(401).json({ error: "No autenticado" });
@@ -270,7 +268,7 @@ export function createLevelsRoutes(db, lessonsPath) {
         if (lessons.length === 0) {
             return res.status(404).json({ error: "Capítulo no encontrado" });
         }
-        const index = buildWordIndex(db);
+        const index = await buildWordIndex(db);
         const ids = new Set();
         for (const lesson of lessons) {
             for (const vocab of lesson.parsed.vocab) {
@@ -286,28 +284,26 @@ export function createLevelsRoutes(db, lessonsPath) {
         const placeholders = idList.map(() => "?").join(",");
         const nowIso = new Date().toISOString();
         const order = mode === "weak"
-            ? `ORDER BY CAST(p.wrong AS REAL) / (p.correct + p.wrong + 1) DESC,
+            ? `ORDER BY p.wrong / (p.correct + p.wrong + 1) DESC,
                    p.ease ASC, p.lapses DESC`
             : mode === "new"
-                ? "ORDER BY RANDOM()"
+                ? "ORDER BY RAND()"
                 : `ORDER BY CASE WHEN p.due_at IS NOT NULL AND p.due_at <= ? THEN 0
                            WHEN p.item_type IS NULL THEN 1 ELSE 2 END,
-                     p.due_at ASC, p.difficulty DESC, RANDOM()`;
+                     p.due_at ASC, p.difficulty DESC, RAND()`;
         const params = [userId, ...idList];
         const paramsForOrder = mode !== "weak" && mode !== "new" ? [nowIso] : [];
-        // Los parámetros del ORDER BY van después de los del WHERE en SQLite.
-        const rows = db
-            .prepare(`SELECT i.*, p.item_type AS progress_item_type,
-                p.ease, p.interval_days, p.repetitions, p.lapses,
-                p.correct, p.wrong, p.last_grade, p.last_response_ms,
-                p.last_reviewed_at, p.due_at, p.difficulty
-         FROM words i
-         LEFT JOIN user_progress p
-           ON p.item_id = i.id AND p.user_id = ? AND p.item_type = 'word'
-         WHERE i.id IN (${placeholders})
-         ${order}
-         LIMIT ${limit}`)
-            .all(...params, ...paramsForOrder);
+        // Los parámetros del ORDER BY van después de los del WHERE en MySQL.
+        const rows = await all(db, `SELECT i.*, p.item_type AS progress_item_type,
+              p.ease, p.interval_days, p.repetitions, p.lapses,
+              p.correct, p.wrong, p.last_grade, p.last_response_ms,
+              p.last_reviewed_at, p.due_at, p.difficulty
+       FROM words i
+       LEFT JOIN user_progress p
+         ON p.item_id = i.id AND p.user_id = ? AND p.item_type = 'word'
+       WHERE i.id IN (${placeholders})
+       ${order}
+       LIMIT ${limit}`, [...params, ...paramsForOrder]);
         res.json({
             chapter,
             mode,
@@ -334,6 +330,6 @@ export function createLevelsRoutes(db, lessonsPath) {
                     : null,
             })),
         });
-    });
+    }));
     return router;
 }

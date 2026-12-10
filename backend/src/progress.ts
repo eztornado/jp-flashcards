@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
-import Database from "better-sqlite3";
 import { z } from "zod";
+import { all, exec, get, run, SqlClient, ensureIndex } from "./db.js";
+import { asyncH } from "./async-handler.js";
 import { toRomaji } from "./lesson-content.js";
 
 /**
@@ -85,51 +86,54 @@ export function computeNextReview(
   };
 }
 
-export function ensureProgressSchema(db: Database.Database): void {
-  db.exec(`
+export async function ensureProgressSchema(db: SqlClient): Promise<void> {
+  await exec(db, `
     CREATE TABLE IF NOT EXISTS user_progress (
-      user_id INTEGER NOT NULL,
-      item_type TEXT NOT NULL CHECK(item_type IN ('word', 'kanji')),
-      item_id INTEGER NOT NULL,
-      ease REAL NOT NULL DEFAULT 2.5,
-      interval_days REAL NOT NULL DEFAULT 0,
-      repetitions INTEGER NOT NULL DEFAULT 0,
-      lapses INTEGER NOT NULL DEFAULT 0,
-      correct INTEGER NOT NULL DEFAULT 0,
-      wrong INTEGER NOT NULL DEFAULT 0,
-      last_grade INTEGER,
-      last_response_ms INTEGER,
-      last_reviewed_at TEXT,
-      due_at TEXT,
-      difficulty REAL NOT NULL DEFAULT 0.3,
+      user_id INT NOT NULL,
+      item_type VARCHAR(10) NOT NULL CHECK(item_type IN ('word', 'kanji')),
+      item_id INT NOT NULL,
+      ease DOUBLE NOT NULL DEFAULT 2.5,
+      interval_days DOUBLE NOT NULL DEFAULT 0,
+      repetitions INT NOT NULL DEFAULT 0,
+      lapses INT NOT NULL DEFAULT 0,
+      correct INT NOT NULL DEFAULT 0,
+      wrong INT NOT NULL DEFAULT 0,
+      last_grade INT NULL,
+      last_response_ms INT NULL,
+      last_reviewed_at VARCHAR(40) NULL,
+      due_at VARCHAR(40) NULL,
+      difficulty DOUBLE NOT NULL DEFAULT 0.3,
       PRIMARY KEY (user_id, item_type, item_id)
-    );
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_user_progress_due
-    ON user_progress (user_id, item_type, due_at);
-  `);
-  db.exec(`
+  await ensureIndex(
+    db,
+    "user_progress",
+    "idx_user_progress_due",
+    // El prefijo (40) permite indexar aunque la columna sea TEXT (BD migrada desde SQLite).
+    "CREATE INDEX idx_user_progress_due ON user_progress (user_id, item_type, due_at(40))",
+  );
+  await exec(db, `
     CREATE TABLE IF NOT EXISTS user_lesson_progress (
-      user_id INTEGER NOT NULL,
-      lesson_id TEXT NOT NULL,
-      completed INTEGER NOT NULL DEFAULT 0,
-      best_score INTEGER NOT NULL DEFAULT 0,
-      attempts INTEGER NOT NULL DEFAULT 0,
-      last_at TEXT NOT NULL,
+      user_id INT NOT NULL,
+      lesson_id VARCHAR(60) NOT NULL,
+      completed TINYINT NOT NULL DEFAULT 0,
+      best_score INT NOT NULL DEFAULT 0,
+      attempts INT NOT NULL DEFAULT 0,
+      last_at VARCHAR(40) NOT NULL,
       PRIMARY KEY (user_id, lesson_id)
-    );
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
-  db.exec(`
+  await exec(db, `
     CREATE TABLE IF NOT EXISTS user_daily_stats (
-      user_id INTEGER NOT NULL,
-      day TEXT NOT NULL,
-      xp INTEGER NOT NULL DEFAULT 0,
-      reviews INTEGER NOT NULL DEFAULT 0,
-      correct INTEGER NOT NULL DEFAULT 0,
-      lessons INTEGER NOT NULL DEFAULT 0,
+      user_id INT NOT NULL,
+      day VARCHAR(10) NOT NULL,
+      xp INT NOT NULL DEFAULT 0,
+      reviews INT NOT NULL DEFAULT 0,
+      correct INT NOT NULL DEFAULT 0,
+      lessons INT NOT NULL DEFAULT 0,
       PRIMARY KEY (user_id, day)
-    );
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 }
 
@@ -223,28 +227,28 @@ function progressDto(row: ProgressRow | undefined | null) {
   };
 }
 
-function getProgressRow(
-  db: Database.Database,
+async function getProgressRow(
+  db: SqlClient,
   userId: number,
   type: ItemType,
   itemId: number,
-): ProgressRow | undefined {
-  return db
-    .prepare(
-      `SELECT * FROM user_progress
-       WHERE user_id = ? AND item_type = ? AND item_id = ?`,
-    )
-    .get(userId, type, itemId) as ProgressRow | undefined;
+): Promise<ProgressRow | undefined> {
+  return get<ProgressRow>(
+    db,
+    `SELECT * FROM user_progress
+     WHERE user_id = ? AND item_type = ? AND item_id = ?`,
+    [userId, type, itemId],
+  );
 }
 
-function getStreak(db: Database.Database, userId: number, now = new Date()): number {
-  const rows = db
-    .prepare(
-      `SELECT day FROM user_daily_stats
-       WHERE user_id = ? AND (reviews > 0 OR lessons > 0)
-       ORDER BY day DESC LIMIT 400`,
-    )
-    .all(userId) as Array<{ day: string }>;
+async function getStreak(db: SqlClient, userId: number, now = new Date()): Promise<number> {
+  const rows = await all<Array<{ day: string }>>(
+    db,
+    `SELECT day FROM user_daily_stats
+     WHERE user_id = ? AND (reviews > 0 OR lessons > 0)
+     ORDER BY day DESC LIMIT 400`,
+    [userId],
+  );
   if (rows.length === 0) return 0;
 
   const days = new Set(rows.map((r) => r.day));
@@ -265,21 +269,23 @@ function getStreak(db: Database.Database, userId: number, now = new Date()): num
   return streak;
 }
 
-function addDailyStats(
-  db: Database.Database,
+async function addDailyStats(
+  db: SqlClient,
   userId: number,
   values: { xp: number; reviews: number; correct: number; lessons: number },
-): void {
+): Promise<void> {
   const day = todayKey();
-  db.prepare(
+  await run(
+    db,
     `INSERT INTO user_daily_stats (user_id, day, xp, reviews, correct, lessons)
      VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id, day) DO UPDATE SET
-       xp = xp + excluded.xp,
-       reviews = reviews + excluded.reviews,
-       correct = correct + excluded.correct,
-       lessons = lessons + excluded.lessons`,
-  ).run(userId, day, values.xp, values.reviews, values.correct, values.lessons);
+     ON DUPLICATE KEY UPDATE
+       xp = xp + VALUES(xp),
+       reviews = reviews + VALUES(reviews),
+       correct = correct + VALUES(correct),
+       lessons = lessons + VALUES(lessons)`,
+    [userId, day, values.xp, values.reviews, values.correct, values.lessons],
+  );
 }
 
 function xpForGrade(grade: number): number {
@@ -304,11 +310,11 @@ const LessonBody = z.object({
   total: z.number().min(1),
 });
 
-export function createProgressRoutes(db: Database.Database): Router {
+export function createProgressRoutes(db: SqlClient): Router {
   const router = Router();
 
   // POST /api/progress/answer
-  router.post("/progress/answer", (req: Request, res: Response) => {
+  router.post("/progress/answer", asyncH(async (req: Request, res: Response) => {
     const userId = Number(req.user?.id);
     if (!userId) return res.status(401).json({ error: "No autenticado" });
     const parsed = AnswerBody.safeParse(req.body);
@@ -320,12 +326,14 @@ export function createProgressRoutes(db: Database.Database): Router {
       parsed.data.grade ??
       (parsed.data.correct === undefined ? 2 : parsed.data.correct ? 2 : 0);
 
-    const item = db
-      .prepare(`SELECT * FROM ${tableFor(itemType)} WHERE id = ?`)
-      .get(itemId);
+    const item = await get(
+      db,
+      `SELECT * FROM ${tableFor(itemType)} WHERE id = ?`,
+      [itemId],
+    );
     if (!item) return res.status(404).json({ error: "Elemento no encontrado" });
 
-    const previous = getProgressRow(db, userId, itemType, itemId);
+    const previous = await getProgressRow(db, userId, itemType, itemId);
     const review = computeNextReview(
       previous
         ? {
@@ -341,61 +349,63 @@ export function createProgressRoutes(db: Database.Database): Router {
     const isCorrect = grade > 0 ? 1 : 0;
     const xp = xpForGrade(grade);
 
-    db.prepare(
+    await run(
+      db,
       `INSERT INTO user_progress
         (user_id, item_type, item_id, ease, interval_days, repetitions, lapses,
          correct, wrong, last_grade, last_response_ms, last_reviewed_at, due_at, difficulty)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(user_id, item_type, item_id) DO UPDATE SET
-         ease = excluded.ease,
-         interval_days = excluded.interval_days,
-         repetitions = excluded.repetitions,
-         lapses = excluded.lapses,
-         correct = user_progress.correct + excluded.correct,
-         wrong = user_progress.wrong + excluded.wrong,
-         last_grade = excluded.last_grade,
-         last_response_ms = COALESCE(excluded.last_response_ms, user_progress.last_response_ms),
-         last_reviewed_at = excluded.last_reviewed_at,
-         due_at = excluded.due_at,
-         difficulty = excluded.difficulty`,
-    ).run(
-      userId,
-      itemType,
-      itemId,
-      review.ease,
-      review.intervalDays,
-      review.repetitions,
-      review.lapses,
-      isCorrect,
-      isCorrect ? 0 : 1,
-      grade,
-      responseMs ?? null,
-      nowIso,
-      review.dueAt,
-      review.difficulty,
+       ON DUPLICATE KEY UPDATE
+         ease = VALUES(ease),
+         interval_days = VALUES(interval_days),
+         repetitions = VALUES(repetitions),
+         lapses = VALUES(lapses),
+         correct = user_progress.correct + VALUES(correct),
+         wrong = user_progress.wrong + VALUES(wrong),
+         last_grade = VALUES(last_grade),
+         last_response_ms = COALESCE(VALUES(last_response_ms), user_progress.last_response_ms),
+         last_reviewed_at = VALUES(last_reviewed_at),
+         due_at = VALUES(due_at),
+         difficulty = VALUES(difficulty)`,
+      [
+        userId,
+        itemType,
+        itemId,
+        review.ease,
+        review.intervalDays,
+        review.repetitions,
+        review.lapses,
+        isCorrect,
+        isCorrect ? 0 : 1,
+        grade,
+        responseMs ?? null,
+        nowIso,
+        review.dueAt,
+        review.difficulty,
+      ],
     );
 
-    addDailyStats(db, userId, {
+    await addDailyStats(db, userId, {
       xp,
       reviews: 1,
       correct: isCorrect,
       lessons: 0,
     });
 
-    const updated = getProgressRow(db, userId, itemType, itemId);
+    const updated = await getProgressRow(db, userId, itemType, itemId);
     res.json({
       ok: true,
       grade,
       xpGained: xp,
-      streak: getStreak(db, userId),
+      streak: await getStreak(db, userId),
       progress: progressDto(updated),
       item: rowToPracticeItem(itemType, item),
       mode,
     });
-  });
+  }));
 
   // POST /api/progress/lesson
-  router.post("/progress/lesson", (req: Request, res: Response) => {
+  router.post("/progress/lesson", asyncH(async (req: Request, res: Response) => {
     const userId = Number(req.user?.id);
     if (!userId) return res.status(401).json({ error: "No autenticado" });
     const parsed = LessonBody.safeParse(req.body);
@@ -408,18 +418,20 @@ export function createProgressRoutes(db: Database.Database): Router {
     const xp = completed ? 25 + Math.round(percent / 10) : 5;
     const now = new Date().toISOString();
 
-    db.prepare(
+    await run(
+      db,
       `INSERT INTO user_lesson_progress
         (user_id, lesson_id, completed, best_score, attempts, last_at)
        VALUES (?, ?, ?, ?, 1, ?)
-       ON CONFLICT(user_id, lesson_id) DO UPDATE SET
-         completed = MAX(user_lesson_progress.completed, excluded.completed),
-         best_score = MAX(user_lesson_progress.best_score, excluded.best_score),
+       ON DUPLICATE KEY UPDATE
+         completed = GREATEST(user_lesson_progress.completed, VALUES(completed)),
+         best_score = GREATEST(user_lesson_progress.best_score, VALUES(best_score)),
          attempts = user_lesson_progress.attempts + 1,
-         last_at = excluded.last_at`,
-    ).run(userId, lessonId, completed, percent, now);
+         last_at = VALUES(last_at)`,
+      [userId, lessonId, completed, percent, now],
+    );
 
-    addDailyStats(db, userId, {
+    await addDailyStats(db, userId, {
       xp,
       reviews: 0,
       correct: 0,
@@ -432,12 +444,12 @@ export function createProgressRoutes(db: Database.Database): Router {
       percent,
       completed: !!completed,
       xpGained: xp,
-      streak: getStreak(db, userId),
+      streak: await getStreak(db, userId),
     });
-  });
+  }));
 
   // GET /api/practice/next?type=word&limit=20&mode=due|new|weak|mixed
-  router.get("/practice/next", (req: Request, res: Response) => {
+  router.get("/practice/next", asyncH(async (req: Request, res: Response) => {
     const userId = Number(req.user?.id);
     if (!userId) return res.status(401).json({ error: "No autenticado" });
     const type: ItemType = req.query.type === "kanji" ? "kanji" : "word";
@@ -453,22 +465,22 @@ export function createProgressRoutes(db: Database.Database): Router {
     let order = "";
     if (mode === "new") {
       where = "WHERE p.item_type IS NULL";
-      order = "ORDER BY RANDOM()";
+      order = "ORDER BY RAND()";
     } else if (mode === "weak") {
       where = "WHERE p.item_type IS NOT NULL";
       order = `ORDER BY
-        CAST(p.wrong AS REAL) / (p.correct + p.wrong + 1) DESC,
+        p.wrong / (p.correct + p.wrong + 1) DESC,
         p.ease ASC, p.lapses DESC, p.last_reviewed_at ASC`;
     } else if (mode === "due") {
       order = `ORDER BY
         CASE WHEN p.due_at IS NOT NULL AND p.due_at <= ? THEN 0
              WHEN p.item_type IS NULL THEN 1 ELSE 2 END,
-        p.due_at ASC, p.difficulty DESC, RANDOM()`;
+        p.due_at ASC, p.difficulty DESC, RAND()`;
     } else {
       order = `ORDER BY
         CASE WHEN p.due_at IS NOT NULL AND p.due_at <= ? THEN 0
              WHEN p.item_type IS NULL THEN 1 ELSE 2 END,
-        p.difficulty DESC, RANDOM()`;
+        p.difficulty DESC, RAND()`;
     }
 
     const params: any[] = [userId, type];
@@ -484,26 +496,26 @@ export function createProgressRoutes(db: Database.Database): Router {
                  ${order}
                  LIMIT ${limit}`;
 
-    const rows = db.prepare(sql).all(...params) as any[];
+    const rows = await all<any[]>(db, sql, params);
     const items = rows.map((row) => ({
       ...rowToPracticeItem(type, row),
       progress: progressDto(row.progress_item_type ? (row as ProgressRow) : null),
     }));
 
-    const dueCount = db
-      .prepare(
-        `SELECT COUNT(*) AS c FROM user_progress
-         WHERE user_id = ? AND item_type = ? AND due_at <= ?`,
-      )
-      .get(userId, type, nowIso) as any;
-    const unseenCount = db
-      .prepare(
-        `SELECT COUNT(*) AS c FROM ${table} i
-         LEFT JOIN user_progress p
-           ON p.item_id = i.id AND p.user_id = ? AND p.item_type = ?
-         WHERE p.item_type IS NULL`,
-      )
-      .get(userId, type) as any;
+    const dueCount = await get<any>(
+      db,
+      `SELECT COUNT(*) AS c FROM user_progress
+       WHERE user_id = ? AND item_type = ? AND due_at <= ?`,
+      [userId, type, nowIso],
+    );
+    const unseenCount = await get<any>(
+      db,
+      `SELECT COUNT(*) AS c FROM ${table} i
+       LEFT JOIN user_progress p
+         ON p.item_id = i.id AND p.user_id = ? AND p.item_type = ?
+       WHERE p.item_type IS NULL`,
+      [userId, type],
+    );
 
     res.json({
       items,
@@ -512,76 +524,76 @@ export function createProgressRoutes(db: Database.Database): Router {
       due: Number(dueCount?.c ?? 0),
       unseen: Number(unseenCount?.c ?? 0),
     });
-  });
+  }));
 
   // GET /api/progress/overview
-  router.get("/progress/overview", (req: Request, res: Response) => {
+  router.get("/progress/overview", asyncH(async (req: Request, res: Response) => {
     const userId = Number(req.user?.id);
     if (!userId) return res.status(401).json({ error: "No autenticado" });
     const nowIso = new Date().toISOString();
     const today = todayKey();
 
     const totalWords = Number(
-      (db.prepare("SELECT COUNT(*) AS c FROM words").get() as any)?.c ?? 0,
+      (await get<any>(db, "SELECT COUNT(*) AS c FROM words"))?.c ?? 0,
     );
     const totalKanji = Number(
-      (db.prepare("SELECT COUNT(*) AS c FROM kanji").get() as any)?.c ?? 0,
+      (await get<any>(db, "SELECT COUNT(*) AS c FROM kanji"))?.c ?? 0,
     );
-    const wordRow = db
-      .prepare(
-        `SELECT COUNT(*) AS seen,
-                SUM(CASE WHEN due_at <= ? THEN 1 ELSE 0 END) AS due,
-                SUM(CASE WHEN repetitions >= 2 THEN 1 ELSE 0 END) AS learned,
-                SUM(CASE WHEN interval_days >= 21 THEN 1 ELSE 0 END) AS mastered
-         FROM user_progress WHERE user_id = ? AND item_type = 'word'`,
-      )
-      .get(nowIso, userId) as any;
-    const kanjiRow = db
-      .prepare(
-        `SELECT COUNT(*) AS seen,
-                SUM(CASE WHEN due_at <= ? THEN 1 ELSE 0 END) AS due,
-                SUM(CASE WHEN repetitions >= 2 THEN 1 ELSE 0 END) AS learned,
-                SUM(CASE WHEN interval_days >= 21 THEN 1 ELSE 0 END) AS mastered
-         FROM user_progress WHERE user_id = ? AND item_type = 'kanji'`,
-      )
-      .get(nowIso, userId) as any;
-    const todayRow = db
-      .prepare(
-        `SELECT xp, reviews, correct, lessons FROM user_daily_stats
-         WHERE user_id = ? AND day = ?`,
-      )
-      .get(userId, today) as any;
-    const totals = db
-      .prepare(
-        `SELECT COALESCE(SUM(xp),0) AS xp, COALESCE(SUM(reviews),0) AS reviews,
-                COALESCE(SUM(lessons),0) AS lessons
-         FROM user_daily_stats WHERE user_id = ?`,
-      )
-      .get(userId) as any;
+    const wordRow = await get<any>(
+      db,
+      `SELECT COUNT(*) AS seen,
+              SUM(CASE WHEN due_at <= ? THEN 1 ELSE 0 END) AS due,
+              SUM(CASE WHEN repetitions >= 2 THEN 1 ELSE 0 END) AS learned,
+              SUM(CASE WHEN interval_days >= 21 THEN 1 ELSE 0 END) AS mastered
+       FROM user_progress WHERE user_id = ? AND item_type = 'word'`,
+      [nowIso, userId],
+    );
+    const kanjiRow = await get<any>(
+      db,
+      `SELECT COUNT(*) AS seen,
+              SUM(CASE WHEN due_at <= ? THEN 1 ELSE 0 END) AS due,
+              SUM(CASE WHEN repetitions >= 2 THEN 1 ELSE 0 END) AS learned,
+              SUM(CASE WHEN interval_days >= 21 THEN 1 ELSE 0 END) AS mastered
+       FROM user_progress WHERE user_id = ? AND item_type = 'kanji'`,
+      [nowIso, userId],
+    );
+    const todayRow = await get<any>(
+      db,
+      `SELECT xp, reviews, correct, lessons FROM user_daily_stats
+       WHERE user_id = ? AND day = ?`,
+      [userId, today],
+    );
+    const totals = await get<any>(
+      db,
+      `SELECT COALESCE(SUM(xp),0) AS xp, COALESCE(SUM(reviews),0) AS reviews,
+              COALESCE(SUM(lessons),0) AS lessons
+       FROM user_daily_stats WHERE user_id = ?`,
+      [userId],
+    );
 
-    const weakWords = db
-      .prepare(
-        `SELECT i.*, p.* FROM user_progress p JOIN words i ON i.id = p.item_id
-         WHERE p.user_id = ? AND p.item_type = 'word'
-         ORDER BY CAST(p.wrong AS REAL) / (p.correct + p.wrong + 1) DESC,
-                  p.ease ASC, p.lapses DESC LIMIT 5`,
-      )
-      .all(userId) as any[];
-    const weakKanji = db
-      .prepare(
-        `SELECT i.*, p.* FROM user_progress p JOIN kanji i ON i.id = p.item_id
-         WHERE p.user_id = ? AND p.item_type = 'kanji'
-         ORDER BY CAST(p.wrong AS REAL) / (p.correct + p.wrong + 1) DESC,
-                  p.ease ASC, p.lapses DESC LIMIT 5`,
-      )
-      .all(userId) as any[];
+    const weakWords = await all<any[]>(
+      db,
+      `SELECT i.*, p.* FROM user_progress p JOIN words i ON i.id = p.item_id
+       WHERE p.user_id = ? AND p.item_type = 'word'
+       ORDER BY p.wrong / (p.correct + p.wrong + 1) DESC,
+                p.ease ASC, p.lapses DESC LIMIT 5`,
+      [userId],
+    );
+    const weakKanji = await all<any[]>(
+      db,
+      `SELECT i.*, p.* FROM user_progress p JOIN kanji i ON i.id = p.item_id
+       WHERE p.user_id = ? AND p.item_type = 'kanji'
+       ORDER BY p.wrong / (p.correct + p.wrong + 1) DESC,
+                p.ease ASC, p.lapses DESC LIMIT 5`,
+      [userId],
+    );
 
-    const lessonStats = db
-      .prepare(
-        `SELECT COUNT(*) AS completed FROM user_lesson_progress
-         WHERE user_id = ? AND completed = 1`,
-      )
-      .get(userId) as any;
+    const lessonStats = await get<any>(
+      db,
+      `SELECT COUNT(*) AS completed FROM user_lesson_progress
+       WHERE user_id = ? AND completed = 1`,
+      [userId],
+    );
 
     const xp = Number(totals?.xp ?? 0);
     const level = Math.floor(Math.sqrt(xp / 50)) + 1;
@@ -616,7 +628,7 @@ export function createProgressRoutes(db: Database.Database): Router {
         level,
         reviews: Number(totals?.reviews ?? 0),
         lessons: Number(totals?.lessons ?? 0),
-        streak: getStreak(db, userId),
+        streak: await getStreak(db, userId),
       },
       weak: {
         words: weakWords.map((row) => ({
@@ -629,10 +641,10 @@ export function createProgressRoutes(db: Database.Database): Router {
         })),
       },
     });
-  });
+  }));
 
   // GET /api/progress/items?type=word&sort=hardest&limit=50
-  router.get("/progress/items", (req: Request, res: Response) => {
+  router.get("/progress/items", asyncH(async (req: Request, res: Response) => {
     const userId = Number(req.user?.id);
     if (!userId) return res.status(401).json({ error: "No autenticado" });
     const type: ItemType = req.query.type === "kanji" ? "kanji" : "word";
@@ -649,15 +661,15 @@ export function createProgressRoutes(db: Database.Database): Router {
           ? "ORDER BY p.last_reviewed_at DESC"
           : sort === "due"
             ? "ORDER BY p.due_at ASC"
-            : `ORDER BY CAST(p.wrong AS REAL) / (p.correct + p.wrong + 1) DESC,
+            : `ORDER BY p.wrong / (p.correct + p.wrong + 1) DESC,
                p.ease ASC, p.lapses DESC`;
-    const rows = db
-      .prepare(
-        `SELECT i.*, p.* FROM user_progress p JOIN ${table} i ON i.id = p.item_id
-         WHERE p.user_id = ? AND p.item_type = ?
-         ${order} LIMIT ${limit}`,
-      )
-      .all(userId, type) as any[];
+    const rows = await all<any[]>(
+      db,
+      `SELECT i.*, p.* FROM user_progress p JOIN ${table} i ON i.id = p.item_id
+       WHERE p.user_id = ? AND p.item_type = ?
+       ${order} LIMIT ${limit}`,
+      [userId, type],
+    );
     res.json({
       type,
       sort,
@@ -666,24 +678,24 @@ export function createProgressRoutes(db: Database.Database): Router {
         progress: progressDto(row),
       })),
     });
-  });
+  }));
 
   // GET /api/progress/history?days=30
-  router.get("/progress/history", (req: Request, res: Response) => {
+  router.get("/progress/history", asyncH(async (req: Request, res: Response) => {
     const userId = Number(req.user?.id);
     if (!userId) return res.status(401).json({ error: "No autenticado" });
     const days = Math.min(
       Math.max(parseInt(String(req.query.days ?? "30"), 10) || 30, 1),
       365,
     );
-    const rows = db
-      .prepare(
-        `SELECT day, xp, reviews, correct, lessons FROM user_daily_stats
-         WHERE user_id = ? ORDER BY day DESC LIMIT ?`,
-      )
-      .all(userId, days) as any[];
+    const rows = await all<any[]>(
+      db,
+      `SELECT day, xp, reviews, correct, lessons FROM user_daily_stats
+       WHERE user_id = ? ORDER BY day DESC LIMIT ${days}`,
+      [userId],
+    );
     res.json({ days: rows.reverse() });
-  });
+  }));
 
   return router;
 }

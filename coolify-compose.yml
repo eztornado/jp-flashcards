@@ -4,15 +4,52 @@
 version: '3.8'
 
 services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      # El pool usa timezone Z: fijamos el servidor en UTC para que
+      # CURRENT_TIMESTAMP escriba siempre en UTC.
+      - --default-time-zone=+00:00
+    environment:
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?Define MYSQL_ROOT_PASSWORD en Coolify antes de desplegar}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-jp_flashcards}
+      - MYSQL_USER=${MYSQL_USER:-jp}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Define MYSQL_PASSWORD en Coolify antes de desplegar}
+    volumes:
+      # Coolify maneja los volúmenes automáticamente
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 60s
+    labels:
+      - coolify.enable=true
+      - coolify.name=JP Flashcards MySQL
+      - coolify.hidden=true
+
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
     restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
     environment:
       - PORT=3000
       - HOST=0.0.0.0
       - NODE_ENV=production
+      # Base de datos MySQL
+      - MYSQL_HOST=mysql
+      - MYSQL_PORT=3306
+      - MYSQL_USER=${MYSQL_USER:-jp}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Define MYSQL_PASSWORD en Coolify antes de desplegar}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-jp_flashcards}
       # IA Configuration (Optional)
       - LLAMACPP_HOST=${LLAMACPP_HOST:-}
       - LLAMACPP_MODEL=${LLAMACPP_MODEL:-gemma4:12b}
@@ -28,8 +65,6 @@ services:
       # Lecciones .html montadas desde el repositorio
       - LESSONS_PATH=/app/html
     volumes:
-      # Coolify maneja los volúmenes automáticamente
-      - jp-data:/app/data
       # Lecciones .html del repositorio (lectura/escritura para el admin)
       - ./html:/app/html
     healthcheck:
@@ -67,7 +102,7 @@ services:
       - coolify.port=80
 
 volumes:
-  jp-data:
+  mysql-data:
     # Coolify configurará el volumen persistente automáticamente
 
 networks:
