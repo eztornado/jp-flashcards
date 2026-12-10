@@ -17,6 +17,10 @@ export function createDb() {
         waitForConnections: true,
         queueLimit: 0,
         timezone: "Z",
+        // Sin CLIENT_FOUND_ROWS, affectedRows en ON DUPLICATE KEY UPDATE devuelve
+        // filas CAMBIADAS: 1 = insert, 2 = update, 0 = sin cambios. Con el flag
+        // activado (default de mysql2) insert y sin-cambios devolverían ambos 1.
+        flags: ["-FOUND_ROWS"],
     });
 }
 // Espera a que MySQL acepte conexiones (en Docker puede arrancar después

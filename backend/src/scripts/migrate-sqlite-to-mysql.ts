@@ -59,12 +59,40 @@ const TABLE_ORDER = [
 
 function translateType(sqliteType: string, colName: string, inPkOrUnique: boolean): string {
   const t = sqliteType.toUpperCase();
-  if (t.startsWith("INTEGER") || t.startsWith("INT")) return "INT";
-  if (t.startsWith("REAL") || t.startsWith("FLOAT") || t.startsWith("DOUBLE")) return "DOUBLE";
   if (inPkOrUnique) return "VARCHAR(255)"; // TEXT no puede ser indexado sin prefijo
+  if (t.startsWith("INT")) return "INT"; // INTEGER, INT, BIGINT, SMALLINT...
+  if (t.startsWith("REAL") || t.startsWith("FLOAT") || t.startsWith("DOUBLE")) return "DOUBLE";
+  if (t.startsWith("DATETIME") || t.startsWith("TIMESTAMP")) return "DATETIME";
+  if (t.startsWith("DATE")) return "DATE";
+  if (t.startsWith("BOOLEAN") || t.startsWith("BOOL")) return "TINYINT(1)";
+  if (t.startsWith("DECIMAL") || t.startsWith("NUMERIC")) return "DOUBLE";
+  if (/^VARCHAR\s*\(\d+\)/.test(t)) return t.replace(/\s+/, ""); // VARCHAR(n) tal cual
   if (t.startsWith("TEXT")) return "LONGTEXT";
   if (t.startsWith("BLOB")) return "LONGBLOB";
   return "LONGTEXT";
+}
+
+// Extrae la cláusula DEFAULT del resto de la definición de columna, si existe.
+// MySQL no admite DEFAULT literal sobre TEXT/BLOB: se omite en ese caso.
+function translateDefault(rest: string, mysqlType: string): string {
+  const m = rest.match(/\bDEFAULT\s+('(?:[^']|'')*'|"(?:[^"]|")*"|CURRENT_TIMESTAMP|\([^)]*\)|[-\w.]+)/i);
+  if (!m) return "";
+  if (/^(LONGTEXT|LONGBLOB)$/i.test(mysqlType)) return "";
+  // El escapado de comillas de SQLite ('') es válido también en MySQL.
+  return ` DEFAULT ${m[1]}`;
+}
+
+/**
+ * Definición de columna para ALTER TABLE ADD COLUMN (sin PRIMARY KEY ni
+ * AUTO_INCREMENT, que no se pueden añadir sobre una tabla ya creada).
+ */
+function translateColumnDef(
+  name: string,
+  sqliteType: string,
+  indexed: boolean,
+): string {
+  const mysqlType = translateType(sqliteType, name, indexed);
+  return `\`${name}\` ${mysqlType}`;
 }
 
 /** Convierte el CREATE TABLE de sqlite en uno compatible con MySQL. */
@@ -134,6 +162,7 @@ function translateCreateTable(
     // El UNIQUE ya queda cubierto por el tipo VARCHAR(255) + índice copiado después;
     // sobre LONGTEXT no se puede crear un UNIQUE sin prefijo.
     if (/\bNOT\s+NULL\b/i.test(rest)) colDef += " NOT NULL";
+    colDef += translateDefault(rest, mysqlType);
     columnDefs.push(colDef);
   }
 
@@ -184,12 +213,26 @@ async function main() {
   ];
 
   let totalRows = 0;
+  let totalIgnored = 0;
   const migratedTables = new Set<string>();
   for (const table of ordered) {
     const ddlRow = sqlite
       .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name = ?")
       .get(table) as any;
     const ddl = String(ddlRow?.sql ?? "");
+
+    // Columnas referenciadas por índices declarados aparte (CREATE INDEX):
+    // deben ser VARCHAR(255), no TEXT/LONGTEXT, para poder indexarse en MySQL.
+    const indexedCols = new Set<string>();
+    for (const idx of sqliteIndexesByTable[table] ?? []) {
+      const cols = String(idx.sql).match(/\(([^)]*)\)/);
+      if (cols) {
+        for (const col of cols[1].split(",")) {
+          const name = col.trim().replace(/["'`[\]]/g, "").split(/\s+/)[0];
+          if (name) indexedCols.add(name.toLowerCase());
+        }
+      }
+    }
 
     // ¿Existe la tabla destino?
     const [rows] = await mysqlConn.query(
@@ -198,25 +241,14 @@ async function main() {
     );
     const exists = Number((rows as any[])[0]?.c ?? 0) > 0;
     if (!exists) {
-      // Columnas referenciadas por índices declarados aparte (CREATE INDEX):
-      // deben ser VARCHAR(255), no TEXT/LONGTEXT, para poder indexarse en MySQL.
-      const indexedCols = new Set<string>();
-      for (const idx of sqliteIndexesByTable[table] ?? []) {
-        const cols = String(idx.sql).match(/\(([^)]*)\)/);
-        if (cols) {
-          for (const col of cols[1].split(",")) {
-            const name = col.trim().replace(/"'`[\]]/g, "").split(/\s+/)[0];
-            if (name) indexedCols.add(name.toLowerCase());
-          }
-        }
-      }
       const createSql = translateCreateTable(ddl, table, indexedCols);
       await mysqlConn.query(createSql);
       console.log(`[migrate] Tabla creada en MySQL: ${table}`);
     }
 
-    // Columnas de cada lado: migraremos la intersección.
-    const sqliteCols = sqlite.prepare(`PRAGMA table_info(${table})`).all().map((c: any) => c.name);
+    // Columnas de cada lado.
+    const sqliteColInfo = sqlite.prepare(`PRAGMA table_info(${table})`).all() as any[];
+    const sqliteCols = sqliteColInfo.map((c) => c.name);
     const [mysqlColsRows] = await mysqlConn.query(
       "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?",
       [table],
@@ -224,6 +256,19 @@ async function main() {
     const mysqlCols = new Set(
       (mysqlColsRows as any[]).map((r) => String(r.column_name).toLowerCase()),
     );
+
+    // Columnas de SQLite que faltan en MySQL: se añaden con ALTER TABLE en
+    // lugar de descartar sus datos en silencio.
+    const missing = sqliteColInfo.filter((c) => !mysqlCols.has(String(c.name).toLowerCase()));
+    for (const col of missing) {
+      const name = String(col.name);
+      const colDef = translateColumnDef(name, String(col.type || "TEXT"), indexedCols.has(name.toLowerCase()));
+      // Nota: sin PRIMARY KEY/AUTO_INCREMENT, que no se pueden añadir por ALTER.
+      await mysqlConn.query(`ALTER TABLE \`${table}\` ADD COLUMN ${colDef}`);
+      mysqlCols.add(name.toLowerCase());
+      console.log(`[migrate] ${table}: columna añadida \`${name}\``);
+    }
+
     const shared = sqliteCols.filter((c: string) => mysqlCols.has(c.toLowerCase()));
     if (shared.length === 0) {
       console.warn(`[migrate] ${table}: sin columnas comunes, se omite`);
@@ -248,6 +293,7 @@ async function main() {
 
     const batchSize = 500;
     let inserted = 0;
+    let ignored = 0;
     for (let i = 0; i < sqliteRows.length; i += batchSize) {
       const batch = sqliteRows.slice(i, i + batchSize);
       const valuesSql = batch.map(() => `(${placeholders})`).join(", ");
@@ -255,15 +301,26 @@ async function main() {
       for (const row of batch) {
         for (const col of shared) params.push(row[col] ?? null);
       }
-      await mysqlConn.query(
+      const [result] = await mysqlConn.query(
         `INSERT IGNORE INTO \`${table}\` (${colList}) VALUES ${valuesSql}`,
         params,
       );
-      inserted += batch.length;
+      const affected = Number((result as any).affectedRows ?? 0);
+      // INSERT IGNORE: affectedRows cuenta solo las insertadas de verdad; las
+      // descartadas (duplicados/truncados) no aparecen.
+      inserted += affected;
+      ignored += batch.length - affected;
     }
     totalRows += inserted;
+    totalIgnored += ignored;
     migratedTables.add(table);
-    console.log(`[migrate] ${table}: ${inserted} filas copiadas`);
+    if (ignored > 0) {
+      console.warn(
+        `[migrate] ${table}: ${inserted} filas copiadas, ${ignored} IGNORADAS (duplicados o datos inválidos)`,
+      );
+    } else {
+      console.log(`[migrate] ${table}: ${inserted} filas copiadas`);
+    }
   }
 
   // Copiar índices (los UNIQUE son imprescindibles para que los upserts
@@ -283,15 +340,26 @@ async function main() {
       .replace(/IF\s+NOT\s+EXISTS\s+/gi, "")
       .replace(/\bCOLLATE\s+\w+/gi, "")
       .replace(/\bAUTOINCREMENT\b/gi, "");
+    const isUnique = /^\s*CREATE\s+UNIQUE\s+INDEX\b/i.test(indexDdl);
     try {
       await mysqlConn.query(indexDdl);
       console.log(`[migrate] Índice creado: ${idx.name} en ${idx.tbl_name}`);
     } catch (err: any) {
+      if (isUnique) {
+        throw new Error(
+          `[migrate] No se pudo crear el índice UNIQUE ${idx.name} en ${idx.tbl_name}: ${err?.message}. ` +
+            "Sin ese UNIQUE los upserts ON DUPLICATE KEY UPDATE insertarían duplicados en lugar de actualizar; se aborta la migración.",
+        );
+      }
       console.warn(`[migrate] Índice ${idx.name} no creado: ${err?.message}`);
     }
   }
 
-  console.log(`\n[migrate] ✓ Migración completada (${totalRows} filas en ${ordered.length} tablas)`);
+  let summary = `\n[migrate] Migración completada: ${totalRows} filas copiadas en ${migratedTables.size} tablas`;
+  if (totalIgnored > 0) {
+    summary += `, ${totalIgnored} filas IGNORADAS por INSERT IGNORE (revisa los avisos por tabla)`;
+  }
+  console.log(summary);
   await mysqlConn.end();
   sqlite.close();
 }

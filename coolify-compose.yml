@@ -14,10 +14,10 @@ services:
       # CURRENT_TIMESTAMP escriba siempre en UTC.
       - --default-time-zone=+00:00
     environment:
-      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-}
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?Define MYSQL_ROOT_PASSWORD en Coolify antes de desplegar}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-jp_flashcards}
       - MYSQL_USER=${MYSQL_USER:-jp}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Define MYSQL_PASSWORD en Coolify antes de desplegar}
     volumes:
       # Coolify maneja los volúmenes automáticamente
       - mysql-data:/var/lib/mysql
@@ -48,7 +48,7 @@ services:
       - MYSQL_HOST=mysql
       - MYSQL_PORT=3306
       - MYSQL_USER=${MYSQL_USER:-jp}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Define MYSQL_PASSWORD en Coolify antes de desplegar}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-jp_flashcards}
       # IA Configuration (Optional)
       - LLAMACPP_HOST=${LLAMACPP_HOST:-}

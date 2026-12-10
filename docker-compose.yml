@@ -9,10 +9,10 @@ services:
       # CURRENT_TIMESTAMP escriba siempre en UTC.
       - --default-time-zone=+00:00
     environment:
-      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-jp-root-cambia-en-produccion}
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?Define MYSQL_ROOT_PASSWORD en el .env}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-jp_flashcards}
       - MYSQL_USER=${MYSQL_USER:-jp}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-jp-cambia-en-produccion}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Define MYSQL_PASSWORD en el .env}
     volumes:
       - mysql-data:/var/lib/mysql
     healthcheck:
@@ -39,7 +39,7 @@ services:
       - MYSQL_HOST=mysql
       - MYSQL_PORT=3306
       - MYSQL_USER=${MYSQL_USER:-jp}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-jp-cambia-en-produccion}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Define MYSQL_PASSWORD en el .env}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-jp_flashcards}
       # Configuración llama.cpp (prioridad sobre Ollama si está configurado)
       - LLAMACPP_HOST=${LLAMACPP_HOST:-}

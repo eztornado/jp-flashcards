@@ -608,8 +608,9 @@ app.use(
 // Auth middleware (must be after express.json and before routes)
 app.use(authMiddleware);
 
-// Healthcheck endpoint - siempre devuelve 200, pero informa del estado de la BD
-// (check cacheado 5 s para no martillear MySQL con los healthchecks).
+// Healthcheck endpoint - 200 si la BD responde y 503 si no, para que los
+// healthchecks/healthchecks de compose y Coolify detecten un backend sin MySQL
+// (sonda cacheada 5 s para no martillear MySQL).
 let lastDbCheck: { at: number; ok: boolean } = { at: 0, ok: true };
 app.get("/health", asyncH(async (req, res) => {
   const now = Date.now();
@@ -620,6 +621,9 @@ app.get("/health", asyncH(async (req, res) => {
     } catch {
       lastDbCheck = { at: now, ok: false };
     }
+  }
+  if (!lastDbCheck.ok) {
+    return res.status(503).json({ status: "degraded", db: false });
   }
   res.json({ status: "ok", db: lastDbCheck.ok });
 }));
@@ -759,12 +763,15 @@ app.put("/api/words/:id", asyncH(async (req, res) => {
   if (!parsed.success)
     return res.status(400).json({ error: parsed.error.flatten() });
   const { kanji, romaji, translation } = parsed.data;
-  const info = await run(
+  // Se comprueba existencia aparte: sin CLIENT_FOUND_ROWS, un UPDATE que no
+  // cambia valores reporta affectedRows 0 y no sirve para detectar el 404.
+  const existing = await get<any>(db, "SELECT id FROM words WHERE id = ?", [id]);
+  if (!existing) return res.status(404).json({ error: "Not found" });
+  await run(
     db,
     "UPDATE words SET kanji=?, romaji=?, translation=? WHERE id=?",
     [kanji, romaji ?? "", translation, id],
   );
-  if (info.changes === 0) return res.status(404).json({ error: "Not found" });
   const row = await get<any>(db, "SELECT * FROM words WHERE id = ?", [id]);
   res.json(rowToWord(row));
 }));
@@ -842,12 +849,13 @@ app.put("/api/kanji/:id", asyncH(async (req, res) => {
   if (!parsed.success)
     return res.status(400).json({ error: parsed.error.flatten() });
   const { kanji, onyomi, kunyomi, translation } = parsed.data;
-  const info = await run(
+  const existing = await get<any>(db, "SELECT id FROM kanji WHERE id = ?", [id]);
+  if (!existing) return res.status(404).json({ error: "Not found" });
+  await run(
     db,
     "UPDATE kanji SET kanji=?, onyomi=?, kunyomi=?, translation=? WHERE id=?",
     [kanji, onyomi ?? "", kunyomi ?? "", translation, id],
   );
-  if (info.changes === 0) return res.status(404).json({ error: "Not found" });
   const row = await get<any>(db, "SELECT * FROM kanji WHERE id = ?", [id]);
   res.json(rowToKanji(row));
 }));
@@ -1321,6 +1329,7 @@ app.post("/api/import", upload.single("file"), requireRole('ADMIN'), asyncH(asyn
 
     let inserted = 0,
       updated = 0,
+      unchanged = 0,
       skipped = 0;
     const errors: Array<{ row: number; reason: string }> = [];
 
@@ -1348,9 +1357,11 @@ app.post("/api/import", upload.single("file"), requireRole('ADMIN'), asyncH(asyn
 
         try {
           const info = await tx.run(insertSql, [kanji, romaji, translation]);
-          // mysql2: affectedRows === 1 ⇒ insert, === 2 ⇒ update (por upsert)
+          // mysql2 + ON DUPLICATE KEY UPDATE: affectedRows 1 ⇒ insert,
+          // 2 ⇒ update y 0 ⇒ la fila ya estaba igual (sin cambios).
           if (info.changes === 1) inserted++;
-          else updated++;
+          else if (info.changes === 2) updated++;
+          else unchanged++;
         } catch (e: any) {
           errors.push({
             row: i + 2 /* +2 por cabecera 1-based */,
@@ -1365,6 +1376,7 @@ app.post("/api/import", upload.single("file"), requireRole('ADMIN'), asyncH(asyn
       totalRows: rows.length,
       inserted,
       updated,
+      unchanged,
       skipped,
       errors,
     });
@@ -1481,16 +1493,18 @@ app.post("/api/import/ocr/save", requireRole("ADMIN"), asyncH(async (req, res) =
      ON DUPLICATE KEY UPDATE translation = VALUES(translation)`;
 
   let inserted = 0,
-    updated = 0;
+    updated = 0,
+    unchanged = 0;
   await withTransaction(db, async (tx) => {
     for (const item of parsed.data.items) {
       const info = await tx.run(insertSql, [item.kanji, item.romaji ?? "", item.translation]);
       if (info.changes === 1) inserted++;
-      else updated++;
+      else if (info.changes === 2) updated++;
+      else unchanged++;
     }
   });
 
-  res.json({ inserted, updated, total: parsed.data.items.length });
+  res.json({ inserted, updated, unchanged, total: parsed.data.items.length });
 }));
 
 // DELETE /api/words  -> elimina TODAS las filas
