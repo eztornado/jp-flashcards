@@ -9,6 +9,7 @@ Proyecto ejemplo producción: https://jpflags.tornadocore.es/
 
 - 📚 **Vocabulario y Kanji**: Dos listas separadas para estudiar
 - 🔊 **Text-to-Speech**: Pronunciación en japonés nativo
+- 🗣️ **Textos de diálogo**: Conversaciones con hasta 5 interlocutores, cada línea con kanji, hiragana y traducción al español, y una voz TTS japonesa distinta por personaje
 - 🧠 **Quiz**: Múltiples modos de estudio (emparejar, traducción, completar)
 - 💬 **Chat AI**: Práctica de conversación con IA
 - 🗄️ **Base de datos SQLite**: Ligera y sin dependencias
@@ -109,6 +110,30 @@ Ver [DOCKER_DEPLOYMENT.md](DOCKER_DEPLOYMENT.md) para instrucciones detalladas.
 - `PUT /api/kanji/:id` → edita kanji
 - `DELETE /api/kanji/:id` → elimina kanji
 
+### Textos de diálogo
+- `GET /api/texts?search=` → listado con resumen (nº de líneas e interlocutores)
+- `GET /api/texts/:id` → texto completo con su contenido JSON
+- `POST /api/texts` → crea texto (ADMIN). Body: `{ title, description?, content }`
+- `PUT /api/texts/:id` → actualiza texto (ADMIN)
+- `DELETE /api/texts/:id` → elimina texto (ADMIN)
+
+El `content` se serializa en JSON en la BD con esta forma (máximo 5 interlocutores):
+
+```json
+{
+  "lines": [
+    { "speaker": 1, "kanji": "こんにちは。", "hiragana": "こんにちは。", "spanish": "Hola." }
+  ],
+  "voices": { "1": "Kyoko", "2": "Otoya" },
+  "names":  { "1": "Tanaka", "2": "Yamada" }
+}
+```
+
+`voices` guarda el nombre de la voz TTS japonesa asignada a cada interlocutor
+(se elige entre las voces japonesas del navegador al crear el texto); la
+reproducción se hace en el cliente con la Web Speech API, con una voz distinta
+por personaje, de forma individual por línea o del diálogo completo.
+
 ### Chat
 - `GET /api/chat/sessions` → lista sesiones de chat
 - `POST /api/chat/sessions` → crea nueva sesión
@@ -202,7 +227,10 @@ jp-flashcards/
 │   │   │   ├── App.tsx       # Flashcards principales
 │   │   │   ├── Admin.tsx     # Gestión de vocabulario/kanji
 │   │   │   ├── Quiz.tsx      # Quizzes interactivos
-│   │   │   └── Chat.tsx      # Chat con IA
+│   │   │   ├── Chat.tsx      # Chat con IA
+│   │   │   ├── Texts.tsx      # Listado de textos de diálogo
+│   │   │   ├── TextDetail.tsx # Detalle y reproducción TTS de un texto
+│   │   │   └── TextEdit.tsx   # Editor de textos (crear/editar, ADMIN)
 │   │   └── main.tsx
 │   ├── Dockerfile
 │   ├── nginx.conf

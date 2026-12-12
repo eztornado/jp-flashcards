@@ -18,6 +18,11 @@ export function createDb() {
         ...cfg,
         connectionLimit: Number(process.env.MYSQL_CONNECTION_LIMIT || 10),
         charset: "utf8mb4_unicode_ci",
+        // MySQL 8 (caching_sha2_password) exige RSA/TLS para intercambiar la
+        // contraseña; sin SSL, el cliente necesita recuperar la clave pública del
+        // servidor. Sin este flag la conexión falla con
+        // PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED en entornos sin TLS (local/Compose).
+        allowPublicKeyRetrieval: true,
         waitForConnections: true,
         queueLimit: 0,
         timezone: "Z",
