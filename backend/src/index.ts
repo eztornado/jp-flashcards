@@ -27,6 +27,7 @@ import { authMiddleware, requireRole } from "./auth/middleware.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { ensureProgressSchema, createProgressRoutes } from "./progress.js";
 import { createLevelsRoutes } from "./levels.js";
+import { createTextsRoutes, ensureTextsSchema } from "./texts.js";
 import {
   createSubscriptionRoutes,
   ensureSubscriptionSchema,
@@ -75,6 +76,9 @@ await ensureProgressSchema(db);
 
 // Suscripciones, prueba legacy y control de acceso.
 await ensureSubscriptionSchema(db);
+
+// Textos de diálogo con varios interlocutores y voces TTS.
+await ensureTextsSchema(db);
 
 // Configuración de zAI GLM
 const ZAI_API_KEY = process.env.ZAI_API_KEY || "";
@@ -643,6 +647,9 @@ app.use("/api", createProgressRoutes(db));
 
 // Menú de niveles, gramática y ejercicios generados desde las lecciones
 app.use("/api", createLevelsRoutes(db, LESSONS_PATH));
+
+// Textos de diálogo (hasta 5 interlocutores, voz TTS japonesa por personaje)
+app.use("/api", createTextsRoutes(db));
 
 const upload = multer({
   storage: multer.memoryStorage(),

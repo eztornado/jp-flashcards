@@ -19,6 +19,9 @@ import Quiz from './pages/Quiz'
 import Login from './pages/Login'
 import Lessons from './pages/Lessons'
 import LessonDetail from './pages/LessonDetail'
+import Texts from './pages/Texts'
+import TextDetail from './pages/TextDetail'
+import TextEdit from './pages/TextEdit'
 import SubscriptionPage from './pages/Subscription'
 
 const router = createBrowserRouter([
@@ -68,6 +71,38 @@ const router = createBrowserRouter([
     element: (
       <ProtectedRoute>
         <LessonDetail />
+      </ProtectedRoute>
+    ),
+  },
+  {
+    path: '/textos',
+    element: (
+      <ProtectedRoute>
+        <Texts />
+      </ProtectedRoute>
+    ),
+  },
+  {
+    path: '/textos/nuevo',
+    element: (
+      <ProtectedRoute requireAdmin>
+        <TextEdit />
+      </ProtectedRoute>
+    ),
+  },
+  {
+    path: '/textos/:id',
+    element: (
+      <ProtectedRoute>
+        <TextDetail />
+      </ProtectedRoute>
+    ),
+  },
+  {
+    path: '/textos/:id/editar',
+    element: (
+      <ProtectedRoute requireAdmin>
+        <TextEdit />
       </ProtectedRoute>
     ),
   },

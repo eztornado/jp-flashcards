@@ -17,6 +17,7 @@ import { authMiddleware, requireRole } from "./auth/middleware.js";
 import { createAuthRoutes } from "./auth/routes.js";
 import { ensureProgressSchema, createProgressRoutes } from "./progress.js";
 import { createLevelsRoutes } from "./levels.js";
+import { createTextsRoutes, ensureTextsSchema } from "./texts.js";
 import { createSubscriptionRoutes, ensureSubscriptionSchema, requireEntitlement, } from "./subscriptions.js";
 import { toRomaji } from "./lesson-content.js";
 import { sendTablePdf } from "./exports/pdf.js";
@@ -47,6 +48,8 @@ console.log(`[INFO] Lessons path: ${LESSONS_PATH}`);
 await ensureProgressSchema(db);
 // Suscripciones, prueba legacy y control de acceso.
 await ensureSubscriptionSchema(db);
+// Textos de diálogo con varios interlocutores y voces TTS.
+await ensureTextsSchema(db);
 // Configuración de zAI GLM
 const ZAI_API_KEY = process.env.ZAI_API_KEY || "";
 const ZAI_MODEL = process.env.ZAI_MODEL || "glm-4-flash";
@@ -526,6 +529,8 @@ app.use("/api", requireEntitlement(db));
 app.use("/api", createProgressRoutes(db));
 // Menú de niveles, gramática y ejercicios generados desde las lecciones
 app.use("/api", createLevelsRoutes(db, LESSONS_PATH));
+// Textos de diálogo (hasta 5 interlocutores, voz TTS japonesa por personaje)
+app.use("/api", createTextsRoutes(db));
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 20 * 1024 * 1024 }, // 20 MB

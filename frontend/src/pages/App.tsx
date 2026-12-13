@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { AppShell, Button, Card, Center, Group, Stack, Text, Title, Burger, Drawer, ScrollArea, SegmentedControl, Avatar } from '@mantine/core'
-import { IconEye, IconRefresh, IconVolume, IconMessageCircle, IconBrain, IconSettings, IconBook2, IconLogout, IconCreditCard } from '@tabler/icons-react'
+import { IconEye, IconRefresh, IconVolume, IconMessageCircle, IconBrain, IconSettings, IconBook2, IconLogout, IconCreditCard, IconMessages } from '@tabler/icons-react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useDisclosure } from '@mantine/hooks'
 import { useAuth } from '../contexts/AuthContext'
@@ -134,6 +134,15 @@ export default function App() {
             </Button>
             <Button
               component={Link}
+              to="/textos"
+              leftSection={<IconMessages size={16} />}
+              onClick={close}
+              fullWidth
+            >
+              Textos
+            </Button>
+            <Button
+              component={Link}
               to="/suscripcion"
               leftSection={<IconCreditCard size={16} />}
               onClick={close}
@@ -176,6 +185,9 @@ export default function App() {
                 </Button>
                 <Button variant="subtle" component={Link} to="/lecciones" leftSection={<IconBook2 size={16} />}>
                   Lecciones
+                </Button>
+                <Button variant="subtle" component={Link} to="/textos" leftSection={<IconMessages size={16} />}>
+                  Textos
                 </Button>
                 <Button variant="subtle" component={Link} to="/suscripcion" leftSection={<IconCreditCard size={16} />}>
                   Suscripción
