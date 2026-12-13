@@ -93,7 +93,7 @@ function translateDefault(rest, mysqlType) {
     return ` DEFAULT ${m[1]}`;
 }
 /** Convierte el CREATE TABLE de sqlite en uno compatible con MySQL. */
-function translateCreateTable(sqliteDdl, table, indexedCols = new Set()) {
+function translateCreateTable(sqliteDdl, table, indexedCols = new Set(), uniqueCols = new Set()) {
     const bodyMatch = sqliteDdl.match(/\(([\s\S]*)\)\s*$/);
     if (!bodyMatch)
         throw new Error(`No se pudo parsear el DDL de ${table}`);
@@ -152,6 +152,14 @@ function translateCreateTable(sqliteDdl, table, indexedCols = new Set()) {
             /\bUNIQUE\b/i.test(rest);
         const mysqlType = translateType(sqliteType, name, isPkCol);
         let colDef = `\`${name}\` ${mysqlType}`;
+        // El UNIQUE de SQLite es byte a byte; el default de la tabla
+        // (utf8mb4_unicode_ci) equipara kana con/sin dakuten (ひる≡ビル,
+        // hiragana≡katakana) y convertiría palabras distintas en duplicados.
+        // Colación a nivel columna = binaria en cualquier sabor (MySQL/MariaDB);
+        // el índice plano que se copia después la hereda.
+        if (uniqueCols.has(name.toLowerCase()) && /CHAR|TEXT/i.test(mysqlType)) {
+            colDef += " COLLATE utf8mb4_bin";
+        }
         if (/\bPRIMARY\s+KEY\b/i.test(rest))
             colDef += " PRIMARY KEY";
         if (/\bAUTOINCREMENT\b/i.test(rest))
@@ -221,19 +229,37 @@ async function main() {
                 }
             }
         }
+        // Columnas de índices UNIQUE declarados aparte: requieren utf8mb4_bin.
+        const uniqueCols = new Set();
+        for (const idx of sqliteIndexesByTable[table] ?? []) {
+            if (!/^\s*CREATE\s+UNIQUE\s+INDEX\b/i.test(String(idx.sql)))
+                continue;
+            const cols = String(idx.sql).match(/\(([^)]*)\)/);
+            if (cols) {
+                for (const col of cols[1].split(",")) {
+                    const name = col.trim().replace(/["'`[\]]/g, "").split(/\s+/)[0];
+                    if (name)
+                        uniqueCols.add(name.toLowerCase());
+                }
+            }
+        }
         // ¿Existe la tabla destino?
         const [rows] = await mysqlConn.query("SELECT COUNT(*) AS c FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?", [table]);
         const exists = Number(rows[0]?.c ?? 0) > 0;
         if (!exists) {
-            const createSql = translateCreateTable(ddl, table, indexedCols);
+            const createSql = translateCreateTable(ddl, table, indexedCols, uniqueCols);
             await mysqlConn.query(createSql);
             console.log(`[migrate] Tabla creada en MySQL: ${table}`);
         }
         // Columnas de cada lado.
         const sqliteColInfo = sqlite.prepare(`PRAGMA table_info(${table})`).all();
         const sqliteCols = sqliteColInfo.map((c) => c.name);
-        const [mysqlColsRows] = await mysqlConn.query("SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?", [table]);
-        const mysqlCols = new Set(mysqlColsRows.map((r) => String(r.column_name).toLowerCase()));
+        // Alias en minúsculas: MySQL 8 devuelve las claves de information_schema
+        // en MAYÚSCULAS (COLUMN_NAME) y MariaDB en minúsculas; el alias fija el
+        // nombre de la clave igual en ambos sabores.
+        const [mysqlColsRows] = await mysqlConn.query("SELECT column_name AS col_name, column_type AS col_type, is_nullable AS col_nullable, column_default AS col_default, collation_name AS col_collation FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?", [table]);
+        const mysqlColInfo = mysqlColsRows;
+        const mysqlCols = new Set(mysqlColInfo.map((r) => String(r.col_name).toLowerCase()));
         // Columnas de SQLite que faltan en MySQL: se añaden con ALTER TABLE en
         // lugar de descartar sus datos en silencio. Se respeta NOT NULL/DEFAULT
         // para que las filas ya existentes no queden a NULL (evita NaN en el SRS).
@@ -242,6 +268,9 @@ async function main() {
             const name = String(col.name);
             const mysqlType = translateType(String(col.type || "TEXT"), name, indexedCols.has(name.toLowerCase()));
             let colDef = `\`${name}\` ${mysqlType}`;
+            if (uniqueCols.has(name.toLowerCase()) && /CHAR|TEXT/i.test(mysqlType)) {
+                colDef += " COLLATE utf8mb4_bin";
+            }
             const notNull = Number(col.notnull) === 1;
             const dflt = col.dflt_value != null ? String(col.dflt_value) : null;
             // DEFAULT literal solo en tipos que lo admiten (TEXT/BLOB no).
@@ -259,6 +288,21 @@ async function main() {
             }
             mysqlCols.add(name.toLowerCase());
             console.log(`[migrate] ${table}: columna añadida \`${name}\``);
+        }
+        // Tablas ya existentes (p. ej. de una migración anterior que falló al
+        // crear índices): sus columnas UNIQUE quedaron en utf8mb4_unicode_ci y
+        // el índice seguiría fallando, porque CREATE TABLE IF NOT EXISTS no las
+        // toca. MODIFY convierte la colación; el índice se reconstruye con ella.
+        for (const name of uniqueCols) {
+            const info = mysqlColInfo.find((r) => String(r.col_name).toLowerCase() === name);
+            if (!info || info.col_collation === "utf8mb4_bin")
+                continue;
+            if (info.col_default != null) {
+                console.warn(`[migrate] ${table}.${name}: MODIFY descartaría el DEFAULT ${info.col_default}; no se convierte`);
+                continue;
+            }
+            await mysqlConn.query(`ALTER TABLE \`${table}\` MODIFY \`${name}\` ${info.col_type} COLLATE utf8mb4_bin${info.col_nullable === "NO" ? " NOT NULL" : ""}`);
+            console.log(`[migrate] ${table}.${name}: colación convertida a utf8mb4_bin`);
         }
         const shared = sqliteCols.filter((c) => mysqlCols.has(c.toLowerCase()));
         if (shared.length === 0) {

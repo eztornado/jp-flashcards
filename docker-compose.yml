@@ -35,9 +35,10 @@ services:
       - HOST=0.0.0.0
       - NODE_ENV=production
       - JWT_SECRET=${JWT_SECRET:-jp-flashcards-dev-secret-cambia-en-produccion}
-      # Base de datos MySQL
-      - MYSQL_HOST=mysql
-      - MYSQL_PORT=3306
+      # Base de datos MySQL: por defecto el servicio "mysql" del compose;
+      # define MYSQL_HOST/MYSQL_PORT en el .env para un MySQL externo.
+      - MYSQL_HOST=${MYSQL_HOST:-mysql}
+      - MYSQL_PORT=${MYSQL_PORT:-3306}
       - MYSQL_USER=${MYSQL_USER:-jp}
       - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Define MYSQL_PASSWORD en el .env}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-jp_flashcards}

@@ -44,9 +44,10 @@ services:
       - PORT=3000
       - HOST=0.0.0.0
       - NODE_ENV=production
-      # Base de datos MySQL
-      - MYSQL_HOST=mysql
-      - MYSQL_PORT=3306
+      # Base de datos MySQL: por defecto el servicio "mysql" del compose;
+      # define MYSQL_HOST/MYSQL_PORT en Coolify para un MySQL externo.
+      - MYSQL_HOST=${MYSQL_HOST:-mysql}
+      - MYSQL_PORT=${MYSQL_PORT:-3306}
       - MYSQL_USER=${MYSQL_USER:-jp}
       - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Define MYSQL_PASSWORD en Coolify antes de desplegar}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-jp_flashcards}

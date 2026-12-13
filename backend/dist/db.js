@@ -115,12 +115,30 @@ async function ensureIndex(db, table, index, ddl) {
         await exec(db, ddl);
 }
 export { ensureIndex };
+// Las columnas de índices UNIQUE van a utf8mb4_bin: la colación de la tabla
+// (utf8mb4_unicode_ci) equipara kana con/sin dakuten (ひる≡ビル,
+// hiragana≡katakana) y convertiría palabras distintas en duplicados, rompiendo
+// el upsert ON DUPLICATE KEY UPDATE. SQLite era binaria; esto restaura eso.
+async function ensureColumnCollation(db, table, column) {
+    // Alias en minúsculas: MySQL 8 devuelve las claves de information_schema
+    // en MAYÚSCULAS y MariaDB en minúsculas; el alias iguala ambos sabores.
+    const row = (await get(db, "SELECT column_type AS col_type, is_nullable AS col_nullable, column_default AS col_default, collation_name AS col_collation FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?", [table, column]));
+    if (!row || row.col_collation === "utf8mb4_bin")
+        return;
+    // MODIFY reescribe la definición completa: con DEFAULT habría que
+    // restituirlo y el literal requiere re-escapado; no se toca en ese caso.
+    if (row.col_default != null) {
+        console.warn(`[db] ${table}.${column}: tiene DEFAULT (${row.col_default}); no se convierte a utf8mb4_bin`);
+        return;
+    }
+    await exec(db, `ALTER TABLE \`${table}\` MODIFY \`${column}\` ${row.col_type} COLLATE utf8mb4_bin${row.col_nullable === "NO" ? " NOT NULL" : ""}`);
+}
 export async function ensureCoreSchema(db) {
     await exec(db, `
     CREATE TABLE IF NOT EXISTS words (
       id INT AUTO_INCREMENT PRIMARY KEY,
-      kanji VARCHAR(255) NOT NULL,
-      romaji VARCHAR(255) NULL,
+      kanji VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
+      romaji VARCHAR(255) COLLATE utf8mb4_bin NULL,
       reading VARCHAR(255) NULL,
       romaji_latin VARCHAR(255) NULL,
       source VARCHAR(255) NULL,
@@ -128,16 +146,20 @@ export async function ensureCoreSchema(db) {
       translation TEXT NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+    // Repara instalaciones previas cuyo índice UNIQUE quedó en unicode_ci.
+    await ensureColumnCollation(db, "words", "kanji");
+    await ensureColumnCollation(db, "words", "romaji");
     await ensureIndex(db, "words", "idx_words_kanji_romaji", "CREATE UNIQUE INDEX idx_words_kanji_romaji ON words (kanji, romaji)");
     await exec(db, `
     CREATE TABLE IF NOT EXISTS kanji (
       id INT AUTO_INCREMENT PRIMARY KEY,
-      kanji VARCHAR(255) NOT NULL,
+      kanji VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
       onyomi VARCHAR(255) NULL,
       kunyomi VARCHAR(255) NULL,
       translation TEXT NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+    await ensureColumnCollation(db, "kanji", "kanji");
     await ensureIndex(db, "kanji", "idx_kanji_kanji", "CREATE UNIQUE INDEX idx_kanji_kanji ON kanji (kanji)");
     await exec(db, `
     CREATE TABLE IF NOT EXISTS chat_sessions (
@@ -160,11 +182,14 @@ export async function ensureCoreSchema(db) {
     await exec(db, `
     CREATE TABLE IF NOT EXISTS users (
       id INT AUTO_INCREMENT PRIMARY KEY,
-      username VARCHAR(24) NOT NULL UNIQUE,
+      username VARCHAR(24) COLLATE utf8mb4_bin NOT NULL UNIQUE,
       password_hash VARCHAR(255) NOT NULL,
       role VARCHAR(10) NOT NULL CHECK(role IN ('USER', 'ADMIN')),
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+    // Sin el atributo UNIQUE en el MODIFY: el índice inline de username ya
+    // existe y MySQL lo conserva/reconstruye con la colación nueva.
+    await ensureColumnCollation(db, "users", "username");
     await ensureIndex(db, "users", "idx_users_username", "CREATE UNIQUE INDEX idx_users_username ON users (username)");
 }
