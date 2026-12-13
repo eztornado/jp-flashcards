@@ -103,7 +103,11 @@ export function playLines(
   } = {},
 ): () => void {
   if (!isSpeechSupported() || lines.length === 0) {
-    opts.onDone?.();
+    // Diferimos onDone (revisión de Kody): los llamadores fijan su estado
+    // (setPlayingAll/setCurrentLine y cancelRef) DESPUÉS de invocar playLines.
+    // Un onDone síncrono se ejecutaría antes de esas asignaciones y dejaría
+    // estado obsoleto en la UI (botón de parar activo, línea resaltada).
+    queueMicrotask(() => opts.onDone?.());
     return () => {};
   }
   const synth = window.speechSynthesis;
