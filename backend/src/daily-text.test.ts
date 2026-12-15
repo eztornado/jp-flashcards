@@ -4,6 +4,7 @@ import {
   DEFAULT_NEWS_URL,
   DEFAULT_TEXT_VOICES,
   DAILY_TEXT_TOOLS,
+  DailyTextBusyError,
   buildAgentMessages,
   buildGeneratedText,
   buildKanjiQuery,
@@ -15,8 +16,10 @@ import {
   dateLabel,
   extractJson,
   generateDailyText,
+  isDailyTextRunning,
   parseJlptLevel,
   parseNewsTitles,
+  randomOffsetFor,
   readDailyTextConfig,
   runDailyTextAgent,
   validateDailyDraft,
@@ -127,26 +130,40 @@ test("clampInt acota y usa el fallback con valores no numéricos", () => {
 });
 
 test("buildVocabQuery construye la consulta según los args del modelo", () => {
-  const { sql, params } = buildVocabQuery({ busqueda: "天気", con_kanji: true, aleatorio: true, limite: 5 });
+  const { sql, params } = buildVocabQuery({ busqueda: "天気", con_kanji: true, limite: 5 });
   assert.match(sql, /WHERE \(kanji LIKE \? OR reading LIKE \? OR translation LIKE \?\) AND kanji RLIKE/);
-  assert.match(sql, /ORDER BY RAND\(\)/);
-  assert.match(sql, /LIMIT 5/);
+  assert.match(sql, /ORDER BY id LIMIT 5/);
   assert.deepEqual(params, ["%天気%", "%天気%", "%天気%"]);
 
   const plain = buildVocabQuery({});
   assert.doesNotMatch(plain.sql, /WHERE/);
-  assert.match(plain.sql, /ORDER BY id DESC LIMIT 10/);
+  assert.match(plain.sql, /ORDER BY id LIMIT 10/);
 
   // el límite se acota y con_kanji solo filtra si es true
   const clamped = buildVocabQuery({ limite: 999, con_kanji: false });
   assert.match(clamped.sql, /LIMIT 30/);
   assert.doesNotMatch(clamped.sql, /RLIKE/);
+
+  // muestreo aleatorio: OFFSET determinista que pasa el executor (sin RAND())
+  const sampled = buildVocabQuery({}, 25);
+  assert.match(sampled.sql, /ORDER BY id LIMIT 10 OFFSET 25/);
+  assert.doesNotMatch(sampled.sql, /RAND/);
+});
+
+test("randomOffsetFor devuelve offsets válidos y seguros", () => {
+  assert.equal(randomOffsetFor(0, 10), 0);
+  assert.equal(randomOffsetFor(5, 10), 0);
+  assert.equal(randomOffsetFor(10, 10), 0);
+  assert.equal(randomOffsetFor(Number.NaN, 10), 0);
+  assert.equal(randomOffsetFor(-3, 10), 0);
+  const off = randomOffsetFor(100, 10);
+  assert.ok(Number.isInteger(off) && off >= 0 && off <= 89, `offset ${off} fuera de rango`);
 });
 
 test("buildKanjiQuery busca en carácter, lecturas y significado", () => {
-  const { sql, params } = buildKanjiQuery({ busqueda: "nieve", aleatorio: true, limite: 3 });
+  const { sql, params } = buildKanjiQuery({ busqueda: "nieve", limite: 3 });
   assert.match(sql, /kanji LIKE \? OR onyomi LIKE \? OR kunyomi LIKE \? OR translation LIKE \?/);
-  assert.match(sql, /ORDER BY RAND\(\) LIMIT 3/);
+  assert.match(sql, /ORDER BY id LIMIT 3/);
   assert.deepEqual(params, ["%nieve%", "%nieve%", "%nieve%", "%nieve%"]);
 });
 
@@ -534,6 +551,29 @@ test("el bucle lanza si se agotan los pasos sin publicar", async () => {
   );
 });
 
+test("buscar_vocabulario muestrea con COUNT + OFFSET, sin RAND()", async () => {
+  const queries: string[] = [];
+  const db = {
+    query: async (sql: string) => {
+      queries.push(sql);
+      if (/COUNT/i.test(sql)) return [[{ n: 100 }], []];
+      return [[{ kanji: "天気", reading: "てんき", translation: "tiempo" }], []];
+    },
+  } as any;
+  const tools = createDailyTextTools({ db, cfg: BASE_CFG, now: new Date(2025, 11, 15) });
+  const result = (await tools.buscar_vocabulario({
+    aleatorio: true,
+    con_kanji: true,
+    limite: 5,
+  })) as any;
+  assert.equal(result.palabras.length, 1);
+  const count = queries.find((q) => /COUNT/i.test(q));
+  assert.match(count!, /SELECT COUNT\(\*\) AS n FROM words WHERE kanji RLIKE/);
+  const select = queries.find((q) => /^SELECT kanji/i.test(q));
+  assert.match(select!, /ORDER BY id LIMIT 5/);
+  assert.doesNotMatch(select!, /RAND/);
+});
+
 // ===== generateDailyText (deduplicación con BD finta) =====
 
 test("generateDailyText salta si el texto de hoy ya existe", async () => {
@@ -563,4 +603,30 @@ test("generateDailyText lanza el agente cuando no hay texto de hoy", async () =>
   });
   assert.equal(result.status, "created");
   assert.equal(result.status === "created" && result.id, 9);
+  assert.equal(isDailyTextRunning(), false); // el cerrojo se libera al terminar
+});
+
+test("generateDailyText serializa generaciones concurrentes (cerrojo)", async () => {
+  const db = { query: async () => [[], []] } as any;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const chat: LlmChatFn = async () => {
+    await gate; // primera generación "colgada" hasta que el test la libere
+    return { content: "", toolCalls: [toolCall("publicar_texto", VALID_DRAFT, "c1")] };
+  };
+  const tools: Record<string, DailyToolFn> = {
+    publicar_texto: async () => ({ publicado: true, id: 1, titulo: "Diario 2025-12-15 · t" }),
+  };
+  const opts = { now: new Date(2025, 11, 15), tools };
+
+  const first = generateDailyText(db, chat, BASE_CFG, opts);
+  assert.equal(isDailyTextRunning(), true);
+  await assert.rejects(
+    generateDailyText(db, chat, BASE_CFG, opts),
+    DailyTextBusyError,
+  );
+  release();
+  const result = await first;
+  assert.equal(result.status, "created");
+  assert.equal(isDailyTextRunning(), false);
 });

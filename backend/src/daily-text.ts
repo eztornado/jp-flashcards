@@ -109,7 +109,12 @@ export function readDailyTextConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): DailyTextConfig {
   const level = parseJlptLevel(env.DAILY_TEXT_JLPT_LEVEL) ?? "N4";
-  const hour = Math.min(23, Math.max(0, Number(env.DAILY_TEXT_HOUR ?? 8) || 0));
+  // OJO: `Number("")` es 0 y con `|| 0` una variable vacía (los compose la
+  // propagan tal cual) fijaría medianoche en vez del default 8.
+  const rawHour = env.DAILY_TEXT_HOUR ? Number(env.DAILY_TEXT_HOUR) : NaN;
+  const hour = Number.isFinite(rawHour)
+    ? Math.min(23, Math.max(0, Math.round(rawHour)))
+    : 8;
   const targetChars = Math.max(
     100,
     Number(env.DAILY_TEXT_TARGET_CHARS ?? 500) || 500,
@@ -394,12 +399,11 @@ interface KanjiRow {
   translation: string;
 }
 
-/** Construye la consulta de vocabulario a partir de los args del modelo. */
-export function buildVocabQuery(args: Record<string, unknown>): {
-  sql: string;
+/** Filtros de la búsqueda de vocabulario (compartidos por COUNT y SELECT). */
+function buildVocabFilter(args: Record<string, unknown>): {
+  where: string;
   params: unknown[];
 } {
-  const limite = clampInt(args.limite, 1, 30, 10);
   const conds: string[] = [];
   const params: unknown[] = [];
   if (typeof args.busqueda === "string" && args.busqueda.trim()) {
@@ -408,20 +412,45 @@ export function buildVocabQuery(args: Record<string, unknown>): {
     params.push(like, like, like);
   }
   if (args.con_kanji === true) conds.push("kanji RLIKE '[一-龯]'");
-  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-  const order = args.aleatorio === true ? "ORDER BY RAND()" : "ORDER BY id DESC";
+  return { where: conds.length ? `WHERE ${conds.join(" AND ")}` : "", params };
+}
+
+/**
+ * Consulta de vocabulario.
+ *
+ * ORDER BY RAND() obliga a MySQL a un full scan + sort de toda la tabla en
+ * cada llamada del agente; el muestreo aleatorio se resuelve con un OFFSET
+ * aleatorio sobre COUNT (ver buscar_vocabulario), así que aquí se ordena por
+ * id y, si se da randomOffset, se salta hasta él.
+ */
+export function buildVocabQuery(
+  args: Record<string, unknown>,
+  randomOffset?: number,
+): { sql: string; params: unknown[] } {
+  const limite = clampInt(args.limite, 1, 30, 10);
+  const { where, params } = buildVocabFilter(args);
+  const offset =
+    randomOffset != null && Number.isFinite(randomOffset) && randomOffset > 0
+      ? Math.floor(randomOffset)
+      : 0;
   return {
-    sql: `SELECT kanji, reading, translation FROM words ${where} ${order} LIMIT ${limite}`,
+    sql: `SELECT kanji, reading, translation FROM words ${where} ORDER BY id LIMIT ${limite}${offset ? ` OFFSET ${offset}` : ""}`,
     params,
   };
 }
 
-/** Construye la consulta de kanji a partir de los args del modelo. */
-export function buildKanjiQuery(args: Record<string, unknown>): {
-  sql: string;
+/** Offset aleatorio para muestrear sin RAND(): 0..max(0, total-limite). */
+export function randomOffsetFor(total: number, limite: number): number {
+  const t = Number.isFinite(total) ? Math.max(0, Math.floor(total)) : 0;
+  if (t <= limite) return 0;
+  return Math.floor(Math.random() * (t - limite));
+}
+
+/** Filtros de la búsqueda de kanji (compartidos por COUNT y SELECT). */
+function buildKanjiFilter(args: Record<string, unknown>): {
+  where: string;
   params: unknown[];
 } {
-  const limite = clampInt(args.limite, 1, 30, 10);
   const conds: string[] = [];
   const params: unknown[] = [];
   if (typeof args.busqueda === "string" && args.busqueda.trim()) {
@@ -431,10 +460,22 @@ export function buildKanjiQuery(args: Record<string, unknown>): {
     const like = `%${args.busqueda.trim()}%`;
     params.push(like, like, like, like);
   }
-  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-  const order = args.aleatorio === true ? "ORDER BY RAND()" : "ORDER BY id DESC";
+  return { where: conds.length ? `WHERE ${conds.join(" AND ")}` : "", params };
+}
+
+/** Consulta de kanji; mismo razonamiento anti-RAND() que buildVocabQuery. */
+export function buildKanjiQuery(
+  args: Record<string, unknown>,
+  randomOffset?: number,
+): { sql: string; params: unknown[] } {
+  const limite = clampInt(args.limite, 1, 30, 10);
+  const { where, params } = buildKanjiFilter(args);
+  const offset =
+    randomOffset != null && Number.isFinite(randomOffset) && randomOffset > 0
+      ? Math.floor(randomOffset)
+      : 0;
   return {
-    sql: `SELECT kanji, onyomi, kunyomi, translation FROM kanji ${where} ${order} LIMIT ${limite}`,
+    sql: `SELECT kanji, onyomi, kunyomi, translation FROM kanji ${where} ORDER BY id LIMIT ${limite}${offset ? ` OFFSET ${offset}` : ""}`,
     params,
   };
 }
@@ -576,17 +617,23 @@ async function publishDraft(
   return { publicado: true, id: info.lastInsertRowid, titulo: draft.title };
 }
 
-/** Último recurso: el modelo devolvió el JSON final sin usar herramientas. */
+/** Último recurso: el modelo devolvió el JSON final sin usar herramientas.
+ *
+ * Solo el fallo de PARSEO se trata como borrador inválido; los errores al
+ * publicar (p. ej. BD caída) se propagan: son fallos de infraestructura y no
+ * deben enmascararse como «borrador inválido» ni provocar reintentos ciegos.
+ */
 async function tryDirectPublish(
   ctx: DailyToolContext,
   content: string,
 ): Promise<PublishedInfo> {
+  let obj: unknown;
   try {
-    const obj = extractJson(content);
-    return await publishDraft(ctx, obj as Record<string, unknown>);
+    obj = extractJson(content);
   } catch {
     return { publicado: false };
   }
+  return await publishDraft(ctx, obj as Record<string, unknown>);
 }
 
 /**
@@ -605,14 +652,38 @@ export function createDailyTextTools(
       return { noticias: newsCache.slice(0, limite) };
     },
     buscar_vocabulario: async (args) => {
+      const limite = clampInt(args.limite, 1, 30, 10);
+      if (args.aleatorio === true) {
+        // Muestreo barato: COUNT con los mismos filtros + OFFSET aleatorio
+        // (ORDER BY RAND() haría un full scan + sort en cada llamada).
+        const { where, params: countParams } = buildVocabFilter(args);
+        const countRows = await all<{ n: number }[]>(
+          ctx.db,
+          `SELECT COUNT(*) AS n FROM words ${where}`,
+          countParams,
+        );
+        const offset = randomOffsetFor(Number(countRows[0]?.n ?? 0), limite);
+        const { sql, params } = buildVocabQuery(args, offset);
+        return { palabras: await all<WordRow[]>(ctx.db, sql, params) };
+      }
       const { sql, params } = buildVocabQuery(args);
-      const palabras = await all<WordRow[]>(ctx.db, sql, params);
-      return { palabras };
+      return { palabras: await all<WordRow[]>(ctx.db, sql, params) };
     },
     buscar_kanji: async (args) => {
+      const limite = clampInt(args.limite, 1, 30, 10);
+      if (args.aleatorio === true) {
+        const { where, params: countParams } = buildKanjiFilter(args);
+        const countRows = await all<{ n: number }[]>(
+          ctx.db,
+          `SELECT COUNT(*) AS n FROM kanji ${where}`,
+          countParams,
+        );
+        const offset = randomOffsetFor(Number(countRows[0]?.n ?? 0), limite);
+        const { sql, params } = buildKanjiQuery(args, offset);
+        return { kanjis: await all<KanjiRow[]>(ctx.db, sql, params) };
+      }
       const { sql, params } = buildKanjiQuery(args);
-      const kanjis = await all<KanjiRow[]>(ctx.db, sql, params);
-      return { kanjis };
+      return { kanjis: await all<KanjiRow[]>(ctx.db, sql, params) };
     },
     textos_recientes: async (args) => {
       const limite = clampInt(args.limite, 1, 10, 5);
@@ -784,6 +855,9 @@ export async function runDailyTextAgent(
         name: call.name,
         content: JSON.stringify(result).slice(0, 8000),
       });
+      // Publicado: cortocircuitar el turno. Si el modelo emitió varias
+      // publicar_texto seguidas, no se ejecutan las demás (duplicados).
+      if (published) break;
     }
 
     if (published) {
@@ -805,17 +879,38 @@ export async function runDailyTextAgent(
 
 // ===== Orquestación (scheduler + endpoint) =====
 
-/** ¿Ya existe el texto diario de hoy? (por prefijo de título y fecha). */
+/** ¿Ya existe el texto diario de `today`? Se filtra por el marcador completo
+ * del título ("Prefijo YYYY-MM-DD…"), calculado en la zona local de Node; no
+ * se usa CURDATE() porque la zona de la sesión MySQL puede no coincidir con
+ * la del proceso (el pool configura timezone: "Z"). */
 export async function dailyTextAlreadyGenerated(
   db: SqlClient,
   titlePrefix: string,
+  today: string = dateLabel(new Date()),
 ): Promise<boolean> {
-  const row = await all<{ id: number }[]>(
+  const rows = await all<{ id: number }[]>(
     db,
-    "SELECT id FROM texts WHERE title LIKE ? AND DATE(created_at) = CURDATE() LIMIT 1",
-    [`${titlePrefix}%`],
+    "SELECT id FROM texts WHERE title LIKE ? LIMIT 1",
+    [`${titlePrefix} ${today}%`],
   );
-  return row.length > 0;
+  return rows.length > 0;
+}
+
+// Cerrojo de generación: solo un agente a la vez por proceso. Scheduler y
+// endpoint comparten esta instancia, así que ni el tick del scheduler ni dos
+// peticiones admin simultáneas pueden lanzar agentes en paralelo.
+let generationBusy = false;
+
+export class DailyTextBusyError extends Error {
+  constructor() {
+    super("Ya hay una generación de texto diario en curso");
+    this.name = "DailyTextBusyError";
+  }
+}
+
+/** ¿Hay una generación en curso? El scheduler la usa para saltar su tick. */
+export function isDailyTextRunning(): boolean {
+  return generationBusy;
 }
 
 export interface GenerateDailyTextDeps {
@@ -825,7 +920,8 @@ export interface GenerateDailyTextDeps {
 
 /**
  * Genera (si toca) el texto diario: comprueba deduplicación y lanza el
- * agente. Lanza si el agente no consigue publicar.
+ * agente. Serializado con el cerrojo de generación; lanza DailyTextBusyError
+ * si ya hay una generación en curso, y propaga los fallos del agente.
  */
 export async function generateDailyText(
   db: Db,
@@ -833,26 +929,33 @@ export async function generateDailyText(
   cfg: DailyTextConfig,
   deps: GenerateDailyTextDeps = {},
 ): Promise<GenerateResult> {
-  const now = deps.now ?? new Date();
-  if (await dailyTextAlreadyGenerated(db, cfg.titlePrefix)) {
-    return { status: "skipped", reason: "already-generated" };
+  if (generationBusy) throw new DailyTextBusyError();
+  generationBusy = true;
+  try {
+    const now = deps.now ?? new Date();
+    const today = dateLabel(now);
+    if (await dailyTextAlreadyGenerated(db, cfg.titlePrefix, today)) {
+      return { status: "skipped", reason: "already-generated" };
+    }
+    console.log(
+      `[daily-text] Generando texto ${today} (JLPT ${cfg.level}, objetivo ${cfg.targetChars} caracteres, ${cfg.speakers} interlocutores, máx ${cfg.maxSteps} pasos)`,
+    );
+    const result = await runDailyTextAgent({
+      db,
+      chat,
+      cfg,
+      now,
+      tools: deps.tools,
+    });
+    return {
+      status: "created",
+      id: result.id,
+      title: result.title,
+      steps: result.steps,
+    };
+  } finally {
+    generationBusy = false;
   }
-  console.log(
-    `[daily-text] Generando texto ${dateLabel(now)} (JLPT ${cfg.level}, objetivo ${cfg.targetChars} caracteres, ${cfg.speakers} interlocutores, máx ${cfg.maxSteps} pasos)`,
-  );
-  const result = await runDailyTextAgent({
-    db,
-    chat,
-    cfg,
-    now,
-    tools: deps.tools,
-  });
-  return {
-    status: "created",
-    id: result.id,
-    title: result.title,
-    steps: result.steps,
-  };
 }
 
 // ===== Scheduler =====
@@ -885,8 +988,16 @@ export function startDailyTextScheduler(opts: {
     const now = new Date();
     if (now.getHours() < cfg.hour) return;
     if (Date.now() - lastFailureAt < pauseMs) return;
+    // No solapar: si otra generación (scheduler o endpoint admin) sigue en
+    // curso, se espera al siguiente tick. El cerrojo de generateDailyText
+    // ya lo impediría, pero así no genera ruido de error.
+    if (isDailyTextRunning()) return;
     try {
-      if (await dailyTextAlreadyGenerated(opts.db, cfg.titlePrefix)) return;
+      if (
+        await dailyTextAlreadyGenerated(opts.db, cfg.titlePrefix, dateLabel(now))
+      ) {
+        return;
+      }
       const result = await generateDailyText(opts.db, opts.chat, cfg, { now });
       if (result.status === "created") {
         console.log(`[daily-text] Texto diario creado: ${result.title}`);
@@ -934,6 +1045,9 @@ export function createDailyTextRoutes(deps: {
           steps: result.steps,
         });
       } catch (err: any) {
+        if (err instanceof DailyTextBusyError) {
+          return res.status(409).json({ error: err.message });
+        }
         console.error(`[daily-text] Error en generación manual: ${err?.message}`);
         res.status(502).json({
           error: err?.message || "Error generando el texto diario",
