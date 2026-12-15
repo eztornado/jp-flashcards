@@ -56,6 +56,15 @@ services:
       # Configuración zAI (opcional)
       - ZAI_API_KEY=${ZAI_API_KEY:-}
       - ZAI_MODEL=${ZAI_MODEL:-}
+      # Texto diario automático (agente con herramientas; ver .env.example)
+      - DAILY_TEXT_JLPT_LEVEL=${DAILY_TEXT_JLPT_LEVEL:-N4}
+      - DAILY_TEXT_HOUR=${DAILY_TEXT_HOUR:-8}
+      - DAILY_TEXT_TARGET_CHARS=${DAILY_TEXT_TARGET_CHARS:-500}
+      - DAILY_TEXT_SPEAKERS=${DAILY_TEXT_SPEAKERS:-3}
+      - DAILY_TEXT_MAX_STEPS=${DAILY_TEXT_MAX_STEPS:-12}
+      - DAILY_TEXT_ENABLED=${DAILY_TEXT_ENABLED:-true}
+      - DAILY_TEXT_NEWS_URL=${DAILY_TEXT_NEWS_URL:-}
+      - DAILY_TEXT_TITLE_PREFIX=${DAILY_TEXT_TITLE_PREFIX:-Diario}
       # Lecciones .html montadas desde el repositorio
       - LESSONS_PATH=/app/html
     volumes:

@@ -116,6 +116,7 @@ Ver [DOCKER_DEPLOYMENT.md](DOCKER_DEPLOYMENT.md) para instrucciones detalladas.
 - `POST /api/texts` → crea texto (ADMIN). Body: `{ title, description?, content }`
 - `PUT /api/texts/:id` → actualiza texto (ADMIN)
 - `DELETE /api/texts/:id` → elimina texto (ADMIN)
+- `POST /api/texts/generate-daily` → fuerza la generación del texto diario (ADMIN)
 
 El `content` se serializa en JSON en la BD con esta forma (máximo 5 interlocutores):
 
@@ -204,6 +205,14 @@ OCR_LESSON_DOC_TYPE=scan   # scan | table
 OCR_VOCAB_DOC_TYPE=table   # table
 OCR_TIMEOUT_MS=300000      # opcional: timeout del OCR (5 min)
 LLM_TIMEOUT_MS=600000      # opcional: timeout del modelo (10 min)
+
+# - Texto diario automático (sección Textos)
+DAILY_TEXT_JLPT_LEVEL=N4   # nivel JLPT de los textos (N5..N1)
+DAILY_TEXT_HOUR=8          # hora local a la que se genera (0-23)
+DAILY_TEXT_TARGET_CHARS=500 # objetivo de caracteres japoneses
+DAILY_TEXT_SPEAKERS=3      # interlocutores del diálogo (2-5)
+# DAILY_TEXT_MAX_STEPS=12  # tope de pasos del agente (consultar→validar→publicar)
+# DAILY_TEXT_ENABLED=false # desactiva el planificador interno
 ```
 
 > ⚠️ El OCR sólo acepta los `doc_type` documentados por el servicio
@@ -262,6 +271,13 @@ jp-flashcards/
 - Práctica de conversación
 - Soporte para IA local (llama.cpp > Ollama) o zAI (nube, solo si hay ZAI_API_KEY)
 - Contexto del vocabulario
+
+### 🗞️ Texto diario automático (agente con herramientas)
+- Cada día un agente LLM (llama.cpp > Ollama > zAI) crea un diálogo nuevo para la sección Textos
+- El agente usa function calling sobre el modelo de datos real: `consultar_noticias` (NHK News Web Easy), `buscar_vocabulario` (`words`), `buscar_kanji` (`kanji`) y `textos_recientes` (no repetir temas)
+- Itera consultar → redactar → `validar_texto` → corregir hasta que el borrador es válido, y lo guarda con `publicar_texto` (tope de pasos configurable)
+- Nivel JLPT configurable con `DAILY_TEXT_JLPT_LEVEL` (por defecto N4), ~500 caracteres recomendados (sin límite estricto)
+- Deduplicación por día (prefijo de título `Diario`); también lanzable con `POST /api/texts/generate-daily` (ADMIN)
 
 ## 🛠️ Troubleshooting
 
