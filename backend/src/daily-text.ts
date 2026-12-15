@@ -638,8 +638,13 @@ async function tryDirectPublish(
 
 /**
  * Ejecutores de las herramientas, ligados al modelo de datos real.
- * Ninguno lanza: los errores se devuelven como resultado para que el
- * modelo pueda corregir.
+ *
+ * Las herramientas de consulta (y validar_texto) no lanzan: los errores se
+ * devuelven como resultado para que el agente los corrija. publicar_texto
+ * es la excepción deliberada: sus fallos de infraestructura (BD caída) se
+ * propagan y abortan la ejecución (ver el bucle de runDailyTextAgent);
+ * solo los borradores inválidos ({publicado: false, issues}) se realimentan
+ * al modelo.
  */
 export function createDailyTextTools(
   ctx: DailyToolContext,
@@ -656,6 +661,9 @@ export function createDailyTextTools(
       if (args.aleatorio === true) {
         // Muestreo barato: COUNT con los mismos filtros + OFFSET aleatorio
         // (ORDER BY RAND() haría un full scan + sort en cada llamada).
+        // OJO: el OFFSET cuenta filas del RESULTADO ordenado, no valores de
+        // id, así que los huecos en los ids son irrelevantes; el reintento
+        // con OFFSET 0 solo cubre borrados concurrentes entre COUNT y SELECT.
         const { where, params: countParams } = buildVocabFilter(args);
         const countRows = await all<{ n: number }[]>(
           ctx.db,
@@ -683,6 +691,8 @@ export function createDailyTextTools(
     buscar_kanji: async (args) => {
       const limite = clampInt(args.limite, 1, 30, 10);
       if (args.aleatorio === true) {
+        // Mismas notas que en buscar_vocabulario: OFFSET sobre el resultado
+        // (no ids) y reintento con OFFSET 0 ante borrados concurrentes.
         const { where, params: countParams } = buildKanjiFilter(args);
         const countRows = await all<{ n: number }[]>(
           ctx.db,
