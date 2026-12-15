@@ -485,19 +485,19 @@ test("si publicar_texto devuelve issues el agente reintenta y publica después",
   assert.equal(result.steps, 2);
 });
 
-test("herramienta desconocida y errores de herramienta se devuelven al modelo", async () => {
+test("herramienta desconocida y errores de herramientas normales se devuelven al modelo", async () => {
   const tools: Record<string, DailyToolFn> = {
-    publicar_texto: async () => {
+    buscar_vocabulario: async () => {
       throw new Error("BD caída");
     },
   };
-  // Paso 1: herramienta desconocida → error controlado. Paso 2: la publicación
-  // falla (BD caída) → error controlado. Paso 3: JSON directo → publicado.
+  // Paso 1: herramienta desconocida → error controlado. Paso 2: herramienta
+  // normal que falla → error controlado. Paso 3: JSON directo → publicado.
   const calls: LlmMessage[][] = [];
   const chat: LlmChatFn = async (messages) => {
     calls.push(messages.map((m) => ({ ...m }) as LlmMessage));
     if (calls.length === 1) return { content: "", toolCalls: [toolCall("herramienta_inventada", {}, "c1")] };
-    if (calls.length === 2) return { content: "", toolCalls: [toolCall("publicar_texto", VALID_DRAFT, "c2")] };
+    if (calls.length === 2) return { content: "", toolCalls: [toolCall("buscar_vocabulario", {}, "c2")] };
     return { content: JSON.stringify(VALID_DRAFT), toolCalls: [] };
   };
 
@@ -515,6 +515,49 @@ test("herramienta desconocida y errores de herramienta se devuelven al modelo", 
   assert.match(String(unknownMsg?.content), /Herramienta desconocida/);
   const errorMsg = calls[2].find((m) => m.role === "tool" && m.tool_call_id === "c2");
   assert.match(String(errorMsg?.content), /BD caída/);
+});
+
+test("un fallo de infraestructura en publicar_texto aborta la ejecución", async () => {
+  const tools: Record<string, DailyToolFn> = {
+    publicar_texto: async () => {
+      throw new Error("BD caída");
+    },
+  };
+  const chat: LlmChatFn = async () => ({
+    content: "",
+    toolCalls: [toolCall("publicar_texto", VALID_DRAFT, "c1")],
+  });
+  // No se reintenta ni se alimenta al modelo: el error se propaga.
+  await assert.rejects(
+    runDailyTextAgent({
+      db: fakeDb(),
+      chat,
+      cfg: BASE_CFG,
+      now: new Date(2025, 11, 15),
+      tools,
+    }),
+    /BD caída/,
+  );
+});
+
+test("buscar_vocabulario reintenta con OFFSET 0 si el muestreo devuelve vacío", async () => {
+  const queries: string[] = [];
+  const db = {
+    query: async (sql: string) => {
+      queries.push(sql);
+      if (/COUNT/i.test(sql)) return [[{ n: 100 }], []];
+      if (/OFFSET/.test(sql)) return [[], []]; // filas borradas entre COUNT y SELECT
+      return [[{ kanji: "天気", reading: "てんき", translation: "tiempo" }], []];
+    },
+  } as any;
+  const tools = createDailyTextTools({ db, cfg: BASE_CFG, now: new Date(2025, 11, 15) });
+  const result = (await tools.buscar_vocabulario({ aleatorio: true, limite: 5 })) as any;
+  assert.equal(result.palabras.length, 1);
+  // dos SELECT de vocabulario: el muestreo con OFFSET y el reintento sin él
+  const selects = queries.filter((q) => /^SELECT kanji/i.test(q));
+  assert.equal(selects.length, 2);
+  assert.match(selects[0], /OFFSET/);
+  assert.doesNotMatch(selects[1], /OFFSET/);
 });
 
 test("sin tool calls el agente avisa y acepta el JSON directo como fallback", async () => {

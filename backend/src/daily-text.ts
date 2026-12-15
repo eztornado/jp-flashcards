@@ -664,7 +664,18 @@ export function createDailyTextTools(
         );
         const offset = randomOffsetFor(Number(countRows[0]?.n ?? 0), limite);
         const { sql, params } = buildVocabQuery(args, offset);
-        return { palabras: await all<WordRow[]>(ctx.db, sql, params) };
+        const palabras = await all<WordRow[]>(ctx.db, sql, params);
+        // Con OFFSET sobre el resultado (no sobre ids) no puede haber listas
+        // vacías por huecos de id; el único caso posible es que se hayan
+        // borrado filas entre el COUNT y el SELECT: reintentamos desde el
+        // principio para no dejar al agente sin vocabulario.
+        if (palabras.length === 0 && offset > 0) {
+          const retry = buildVocabQuery(args, 0);
+          return {
+            palabras: await all<WordRow[]>(ctx.db, retry.sql, retry.params),
+          };
+        }
+        return { palabras };
       }
       const { sql, params } = buildVocabQuery(args);
       return { palabras: await all<WordRow[]>(ctx.db, sql, params) };
@@ -680,7 +691,14 @@ export function createDailyTextTools(
         );
         const offset = randomOffsetFor(Number(countRows[0]?.n ?? 0), limite);
         const { sql, params } = buildKanjiQuery(args, offset);
-        return { kanjis: await all<KanjiRow[]>(ctx.db, sql, params) };
+        const kanjis = await all<KanjiRow[]>(ctx.db, sql, params);
+        if (kanjis.length === 0 && offset > 0) {
+          const retry = buildKanjiQuery(args, 0);
+          return {
+            kanjis: await all<KanjiRow[]>(ctx.db, retry.sql, retry.params),
+          };
+        }
+        return { kanjis };
       }
       const { sql, params } = buildKanjiQuery(args);
       return { kanjis: await all<KanjiRow[]>(ctx.db, sql, params) };
@@ -766,11 +784,9 @@ async function executeToolCall(
       error: `Herramienta desconocida: ${call.name}. Herramientas disponibles: ${Object.keys(tools).join(", ")}`,
     };
   }
-  try {
-    return await fn(call.arguments ?? {});
-  } catch (err: any) {
-    return { ok: false, error: err?.message || String(err) };
-  }
+  // Sin try/catch: los errores de infraestructura (p. ej. BD caída al
+  // publicar) se propagan al bucle, que decide según la herramienta.
+  return await fn(call.arguments ?? {});
 }
 
 export interface AgentRunOptions {
@@ -839,7 +855,17 @@ export async function runDailyTextAgent(
 
     let published: PublishedInfo | null = null;
     for (const call of response.toolCalls) {
-      const result = await executeToolCall(tools, call);
+      let result: unknown;
+      try {
+        result = await executeToolCall(tools, call);
+      } catch (err: any) {
+        // publicar_texto es el paso de cierre: un fallo de infraestructura
+        // (BD caída) debe abortar la ejecución, no realimentar al modelo para
+        // que siga iterando. En el resto de herramientas el error se devuelve
+        // como resultado para que el agente lo corrija.
+        if (call.name === "publicar_texto") throw err;
+        result = { ok: false, error: err?.message || String(err) };
+      }
       if (call.name === "publicar_texto") {
         const info = result as PublishedInfo;
         if (info?.publicado) published = info;
