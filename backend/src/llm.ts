@@ -17,12 +17,15 @@ import axios from "axios";
  * Ambas comparten configuración, reintentos y mapeo de errores.
  */
 
-// Configuración de zAI GLM (retrocompatibilidad, solo si hay ZAI_API_KEY)
+// Configuración de zAI GLM (retrocompatibilidad, solo si hay ZAI_API_KEY).
+// ZAI_BASE_URL permite apuntar a un endpoint OpenAI-compatible propio
+// (p. ej. el coding plan de z.ai: https://api.z.ai/api/coding/paas/v4);
+// el código llama a {ZAI_BASE_URL}/chat/completions con Bearer ZAI_API_KEY.
 export const ZAI_API_KEY = process.env.ZAI_API_KEY || "";
 export const ZAI_MODEL = process.env.ZAI_MODEL || "glm-4-flash";
 // Modelo con visión (GLM-4V) para validar dibujos a mano alzada del quiz.
 export const ZAI_VISION_MODEL = process.env.ZAI_VISION_MODEL || "glm-4v-flash";
-export const ZAI_BASE_URL = "https://open.bigmodel.cn/api/paas/v4";
+export const ZAI_BASE_URL = (process.env.ZAI_BASE_URL || "https://open.bigmodel.cn/api/paas/v4").replace(/\/$/, "");
 
 // Configuración de Ollama local
 export const OLLAMA_HOST = process.env.OLLAMA_HOST || "";
@@ -42,13 +45,36 @@ const OLLAMA_CHAT_URL = OLLAMA_HOST
 
 export type LlmProvider = "llama.cpp" | "Ollama" | "zAI";
 
-export const activeProvider: LlmProvider | null = LLAMACPP_HOST
-  ? "llama.cpp"
-  : OLLAMA_HOST
-    ? "Ollama"
-    : ZAI_API_KEY
-      ? "zAI"
-      : null;
+/**
+ * Resuelve el proveedor activo.
+ *
+ * Por defecto manda la prioridad histórica del proyecto: llama.cpp > Ollama >
+ * zAI (el primero que esté configurado). LLM_PROVIDER ("llama.cpp", "ollama",
+ * "zai") permite FORZAR el proveedor cuando hay varios configurados, p. ej.
+ * para usar el coding plan de z.ai sin vaciar LLAMACPP_HOST. El override se
+ * ignora (con aviso) si al proveedor elegido le falta su configuración.
+ */
+export function resolveActiveProvider(
+  env: NodeJS.ProcessEnv = process.env,
+): LlmProvider | null {
+  const override = String(env.LLM_PROVIDER || "").trim().toLowerCase();
+  const hasLlamacpp = Boolean((env.LLAMACPP_HOST || "").trim());
+  const hasOllama = Boolean((env.OLLAMA_HOST || "").trim());
+  const hasZai = Boolean((env.ZAI_API_KEY || "").trim());
+  if (override) {
+    if ((override === "llama.cpp" || override === "llamacpp") && hasLlamacpp) {
+      return "llama.cpp";
+    }
+    if (override === "ollama" && hasOllama) return "Ollama";
+    if (override === "zai" && hasZai) return "zAI";
+    console.warn(
+      `[llm] LLM_PROVIDER="${override}" ignorado: falta la configuración del proveedor (LLAMACPP_HOST/OLLAMA_HOST/ZAI_API_KEY). Se usa la prioridad por defecto.`,
+    );
+  }
+  return hasLlamacpp ? "llama.cpp" : hasOllama ? "Ollama" : hasZai ? "zAI" : null;
+}
+
+export const activeProvider: LlmProvider | null = resolveActiveProvider();
 
 // Resuelve el identificador real del modelo en el servidor llama.cpp.
 // El modelo puede estar cargado con un id tipo ruta ("/root/llama-models/gemma-4-...gguf"),

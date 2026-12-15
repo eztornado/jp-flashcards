@@ -53,9 +53,12 @@ services:
       - OCR_API_KEY=${OCR_API_KEY:-}
       - OCR_LESSON_DOC_TYPE=${OCR_LESSON_DOC_TYPE:-scan}
       - OCR_VOCAB_DOC_TYPE=${OCR_VOCAB_DOC_TYPE:-table}
-      # Configuración zAI (opcional)
+      # Configuración zAI (opcional; ZAI_BASE_URL permite endpoints propios,
+      # p. ej. el coding plan de z.ai) y selector de proveedor
       - ZAI_API_KEY=${ZAI_API_KEY:-}
       - ZAI_MODEL=${ZAI_MODEL:-}
+      - ZAI_BASE_URL=${ZAI_BASE_URL:-}
+      - LLM_PROVIDER=${LLM_PROVIDER:-}
       # Texto diario automático (agente con herramientas; ver .env.example)
       - DAILY_TEXT_JLPT_LEVEL=${DAILY_TEXT_JLPT_LEVEL:-N4}
       - DAILY_TEXT_HOUR=${DAILY_TEXT_HOUR:-8}

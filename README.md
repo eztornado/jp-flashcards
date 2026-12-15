@@ -197,6 +197,8 @@ OLLAMA_HOST=http://ollama:11434  # Para IA local
 OLLAMA_MODEL=llama3.1
 ZAI_API_KEY=tu_key               # Para IA en la nube
 ZAI_MODEL=glm-4-flash
+ZAI_BASE_URL=https://open.bigmodel.cn/api/paas/v4  # o tu endpoint OpenAI-compatible
+LLM_PROVIDER=                    # fuerza el proveedor: llama.cpp | ollama | zai
 
 # - OCR (necesario para importar vocabulario y generar lecciones)
 OCR_BASE_URL=https://ocr.reigreengroup.com
