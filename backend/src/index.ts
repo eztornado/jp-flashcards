@@ -29,11 +29,33 @@ import { ensureProgressSchema, createProgressRoutes } from "./progress.js";
 import { createLevelsRoutes } from "./levels.js";
 import { createTextsRoutes, ensureTextsSchema } from "./texts.js";
 import {
+  createDailyTextRoutes,
+  startDailyTextScheduler,
+} from "./daily-text.js";
+import {
   createSubscriptionRoutes,
   ensureSubscriptionSchema,
   requireEntitlement,
 } from "./subscriptions.js";
 import { toRomaji } from "./lesson-content.js";
+import {
+  activeProvider,
+  callLLM,
+  callLLMWithTools,
+  describeHttpError,
+  isTimeoutError,
+  LLAMACPP_HOST,
+  LLAMACPP_MODEL,
+  OLLAMA_HOST,
+  OLLAMA_MODEL,
+  resolveLlamacppModel,
+  sleep,
+  withRetry,
+  ZAI_API_KEY,
+  ZAI_BASE_URL,
+  ZAI_MODEL,
+  ZAI_VISION_MODEL,
+} from "./llm.js";
 import { sendTablePdf } from "./exports/pdf.js";
 import { sendAnkiDeck } from "./exports/anki.js";
 import { sendLessonPdf } from "./exports/lesson-pdf.js";
@@ -80,20 +102,8 @@ await ensureSubscriptionSchema(db);
 // Textos de diálogo con varios interlocutores y voces TTS.
 await ensureTextsSchema(db);
 
-// Configuración de zAI GLM
-const ZAI_API_KEY = process.env.ZAI_API_KEY || "";
-const ZAI_MODEL = process.env.ZAI_MODEL || "glm-4-flash";
-// Modelo con visión (GLM-4V) para validar dibujos a mano alzada del quiz.
-const ZAI_VISION_MODEL = process.env.ZAI_VISION_MODEL || "glm-4v-flash";
-const ZAI_BASE_URL = "https://open.bigmodel.cn/api/paas/v4";
+// La configuración del LLM (llama.cpp > Ollama > zAI) vive en src/llm.ts.
 
-// Configuración de Ollama Local
-const OLLAMA_HOST = process.env.OLLAMA_HOST || "";
-const OLLAMA_MODEL = process.env.OLLAMA_MODEL || "llama3.1";
-// Configuración de llama.cpp (servidor OpenAI-compatible)
-// Tiene prioridad sobre Ollama si está configurado
-const LLAMACPP_HOST = (process.env.LLAMACPP_HOST || "").replace(/\/$/, "");
-const LLAMACPP_MODEL = process.env.LLAMACPP_MODEL || "gemma4:12b";
 // Configuración del microservicio OCR (reigreengroup)
 const OCR_BASE_URL = (process.env.OCR_BASE_URL || "https://ocr.reigreengroup.com").replace(/\/$/, "");
 const OCR_API_KEY = process.env.OCR_API_KEY || "";
@@ -110,289 +120,8 @@ const OCR_SUPPORTED_DOC_TYPES = new Set([
 ]);
 const OCR_LESSON_DOC_TYPE = process.env.OCR_LESSON_DOC_TYPE || "scan";
 const OCR_VOCAB_DOC_TYPE = process.env.OCR_VOCAB_DOC_TYPE || "table";
-// Timeouts (ms). El OCR normal tarda 10-60 s por página; el LLM 60-120 s.
+// Timeout (ms). El OCR normal tarda 10-60 s por página; el del LLM está en llm.ts.
 const OCR_TIMEOUT_MS = Number(process.env.OCR_TIMEOUT_MS || 300_000);
-const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS || 600_000);
-const OLLAMA_CHAT_URL = OLLAMA_HOST
-  ? `${OLLAMA_HOST.replace(/\/$/, '')}/api/chat`
-  : "";
-
-// Resuelve el identificador real del modelo en el servidor llama.cpp.
-// El modelo puede estar cargado con un id tipo ruta ("/root/llama-models/gemma-4-...gguf"),
-// así que consultamos /v1/models y buscamos el que coincida con LLAMACPP_MODEL
-// por substring (ej: "gemma4:12b" -> gemma-4-12b...). Cacheamos el resultado.
-let llamacppModelIdCache: string | null = null;
-async function resolveLlamacppModel(): Promise<string> {
-  if (llamacppModelIdCache) return llamacppModelIdCache;
-  try {
-    const r = await axios.get(`${LLAMACPP_HOST}/v1/models`, { timeout: 10_000 });
-    const ids: string[] = (r.data?.data ?? r.data?.models ?? [])
-      .map((m: any) => m.id || m.model || m.name)
-      .filter((id: any) => typeof id === "string" && id.length > 0);
-    const wanted = LLAMACPP_MODEL.toLowerCase().replace(/[^a-z0-9]/g, "");
-    const found =
-      ids.find((id) => {
-        const norm = id.toLowerCase().replace(/[^a-z0-9]/g, "");
-        return norm.includes(wanted) || wanted.includes(norm);
-      }) || ids[0];
-    if (found) {
-      console.log(`[llama.cpp] Modelo resuelto: ${found} (buscado: ${LLAMACPP_MODEL})`);
-      llamacppModelIdCache = found;
-      return found;
-    }
-  } catch (e: any) {
-    console.warn("[llama.cpp] No se pudo listar modelos:", e?.message);
-  }
-  return LLAMACPP_MODEL;
-}
-
-// Función auxiliar para llamar al modelo de IA.
-// El proveedor se resuelve AQUÍ (no en los puntos de llamada) según los env:
-// prioridad llama.cpp > Ollama > zAI. zAI solo se usa si hay ZAI_API_KEY.
-const activeProvider: "llama.cpp" | "Ollama" | "zAI" | null = LLAMACPP_HOST
-  ? "llama.cpp"
-  : OLLAMA_HOST
-    ? "Ollama"
-    : ZAI_API_KEY
-      ? "zAI"
-      : null;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isTimeoutError(err: any): boolean {
-  return (
-    err?.code === "ECONNABORTED" ||
-    err?.code === "ETIMEDOUT" ||
-    /timeout of \d+ms exceeded/i.test(err?.message ?? "")
-  );
-}
-
-// Texto legible de un error HTTP: "HTTP 500 (sin cuerpo)", "HTTP 503: no available server"...
-function describeHttpError(err: any): string {
-  if (err?.response) {
-    const data = err.response.data;
-    const body = typeof data === "string" ? data : JSON.stringify(data ?? {});
-    const trimmed = (body || "").trim();
-    const suffix =
-      trimmed && trimmed !== "{}" ? `: ${trimmed.slice(0, 300)}` : " (sin cuerpo)";
-    return `HTTP ${err.response.status}${suffix}`;
-  }
-  const detail = [err?.code, err?.message].filter(Boolean).join(": ");
-  return detail || String(err);
-}
-
-// Solo reintentamos fallos transitorios. Un timeout NO se reintenta: ya hemos
-// esperado varios minutos y duplicarlo empeora la experiencia.
-function isRetryableError(err: any): boolean {
-  if (err?.response) {
-    const status = err.response.status;
-    return status >= 500 || status === 429;
-  }
-  if (isTimeoutError(err)) return false;
-  return /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ECONNRESET|EPIPE|EHOSTUNREACH|ENETUNREACH/i.test(
-    String(err?.code ?? ""),
-  );
-}
-
-// Reintenta una llamada externa (el router de llama.cpp devuelve 500 sin cuerpo
-// mientras recarga el modelo, y el OCR a veces responde 503 puntualmente).
-async function withRetry<T>(
-  label: string,
-  fn: () => Promise<T>,
-  attempts = 2,
-  delayMs = 4_000,
-): Promise<T> {
-  let lastError: any;
-  for (let i = 1; i <= attempts; i++) {
-    try {
-      return await fn();
-    } catch (err: any) {
-      lastError = err;
-      if (i === attempts || !isRetryableError(err)) throw err;
-      console.warn(
-        `[${label}] Intento ${i}/${attempts} falló (${describeHttpError(err)}). Reintentando en ${delayMs * i} ms...`,
-      );
-      await sleep(delayMs * i);
-    }
-  }
-  throw lastError;
-}
-
-async function callLLM(
-  messages: any[],
-  extraOptions?: { temperature?: number; num_ctx?: number; max_tokens?: number },
-): Promise<string> {
-  if (!activeProvider) {
-    throw new Error(
-      "Ningún modelo de IA está configurado: define LLAMACPP_HOST (llama.cpp), OLLAMA_HOST (Ollama) o ZAI_API_KEY (zAI) en el .env"
-    );
-  }
-  try {
-    const isLlamacpp = activeProvider === "llama.cpp";
-    const isOllama = activeProvider === "Ollama";
-
-    if (isLlamacpp) {
-      // Llamada a llama.cpp usando la API OpenAI-compatible /v1/chat/completions
-      const llamacppModel = await resolveLlamacppModel();
-      console.log("[llama.cpp Request] URL:", `${LLAMACPP_HOST}/v1/chat/completions`);
-      console.log("[llama.cpp Request] Model:", llamacppModel);
-
-      const response = await withRetry(
-        "llama.cpp",
-        () =>
-          axios.post(
-            `${LLAMACPP_HOST}/v1/chat/completions`,
-            {
-              model: llamacppModel,
-              messages: messages.map((m) => ({ role: m.role, content: m.content })),
-              stream: false,
-              temperature: extraOptions?.temperature ?? 0.7,
-              max_tokens: extraOptions?.max_tokens ?? 2048,
-            },
-            {
-              headers: { "Content-Type": "application/json" },
-              timeout: LLM_TIMEOUT_MS,
-              maxBodyLength: Infinity,
-            }
-          ),
-        // El router recarga el modelo cuando otro cliente pide uno distinto:
-        // 3 intentos cubren los reinicios típicos de ~20 s.
-        3,
-        5_000,
-      );
-
-      console.log("[llama.cpp Response] Status:", response.status);
-
-      const choice = response.data.choices?.[0];
-      console.log(
-        "[llama.cpp Response] finish_reason:",
-        choice?.finish_reason,
-        "| reasoning chars:",
-        choice?.message?.reasoning_content?.length ?? 0,
-      );
-
-      // Los modelos "thinking" (como gemma4) pueden devolver el texto en
-      // reasoning_content si agotan los tokens antes de emitir content.
-      const reply = choice?.message?.content || "";
-      if (!reply) {
-        if (choice?.finish_reason === "length") {
-          throw new Error(
-            "El modelo agotó el límite de tokens antes de escribir la respuesta. " +
-            "Prueba con menos capturas o con un modelo sin razonamiento."
-          );
-        }
-        if (choice?.message?.reasoning_content) {
-          throw new Error(
-            "El modelo solo devolvió razonamiento interno (reasoning_content) sin respuesta final. " +
-            "Prueba de nuevo o usa otro modelo."
-          );
-        }
-        console.error("[llama.cpp Error] Empty response, full data:", JSON.stringify(response.data).slice(0, 1000));
-        throw new Error("llama.cpp devolvió una respuesta vacía");
-      }
-      return reply;
-    }
-
-    if (isOllama) {
-      // Llamada a Ollama usando /api/chat
-      const ollamaMessages = messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
-
-      console.log("[Ollama Request] URL:", OLLAMA_CHAT_URL);
-      console.log("[Ollama Request] Model:", OLLAMA_MODEL);
-      console.log("[Ollama Request] Messages:", ollamaMessages);
-
-      const response = await axios.post(
-        OLLAMA_CHAT_URL,
-        {
-          model: OLLAMA_MODEL,
-          messages: ollamaMessages,
-          stream: false,
-          options: {
-            temperature: extraOptions?.temperature ?? 0.7,
-            top_p: 0.9,
-            ...(extraOptions?.num_ctx ? { num_ctx: extraOptions.num_ctx } : {}),
-          },
-        },
-        {
-          headers: {
-            "Content-Type": "application/json",
-          },
-        }
-      );
-
-      console.log("[Ollama Response] Status:", response.status);
-      console.log("[Ollama Response] Data:", JSON.stringify(response.data, null, 2));
-
-      const reply = response.data.message?.content || response.data.response || "";
-      if (!reply) {
-        console.error("[Ollama Error] Empty response, full data:", response.data);
-        return "Lo siento, no pude generar una respuesta.";
-      }
-      return reply;
-    } else {
-      // zAI GLM (retrocompatibilidad, solo si ZAI_API_KEY está seteada)
-      const response = await axios.post(
-        `${ZAI_BASE_URL}/chat/completions`,
-        {
-          model: ZAI_MODEL,
-          messages: messages,
-          temperature: extraOptions?.temperature ?? 0.7,
-          max_tokens: extraOptions?.max_tokens ?? 500,
-          stream: false,
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${ZAI_API_KEY}`,
-            "Content-Type": "application/json",
-          },
-        }
-      );
-
-      return (
-        response.data.choices[0]?.message?.content ||
-        "Lo siento, no pude generar una respuesta."
-      );
-    }
-  } catch (error: any) {
-    // Errores propios (respuesta vacía, límite de tokens...): se propagan tal cual.
-    if (!error?.response && !error?.code) throw error;
-
-    const apiMessage = error.response?.data?.error?.message;
-    const status = error.response?.status;
-    const detail = describeHttpError(error);
-    const targetHost =
-      activeProvider === "llama.cpp"
-        ? LLAMACPP_HOST
-        : activeProvider === "Ollama"
-          ? OLLAMA_HOST
-          : ZAI_BASE_URL;
-
-    let hint = "";
-    if (!error.response) {
-      hint = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|ECONNRESET|EHOSTUNREACH|ENETUNREACH/i.test(
-        detail,
-      )
-        ? ` (¿es alcanzable ${targetHost} desde este servidor? ¿VPN/Netbird conectada?)`
-        : "";
-    } else if (status && status >= 500) {
-      hint = " (el servidor del modelo puede estar cargando o reiniciándose; reintenta en unos segundos)";
-    }
-
-    console.error(`[LLM Error] ${activeProvider}: ${detail}${hint}`);
-
-    throw new Error(
-      apiMessage
-        ? `${apiMessage} (${activeProvider}, HTTP ${status})`
-        : `Error al comunicarse con el modelo de IA (${activeProvider}): ${detail}${hint}`,
-    );
-  }
-}
-
 // Repara texto que llega doblemente codificado (UTF-8 interpretado como
 // Latin-1). El microservicio OCR devuelve a veces cadenas tipo
 // "æ\x9c¬èª\x9e" en lugar de "日本語"; reinterpretando los bytes se recupera.
@@ -650,6 +379,11 @@ app.use("/api", createLevelsRoutes(db, LESSONS_PATH));
 
 // Textos de diálogo (hasta 5 interlocutores, voz TTS japonesa por personaje)
 app.use("/api", createTextsRoutes(db));
+
+// Texto diario automático (POST /api/texts/generate-daily, ADMIN): un agente
+// con herramientas que consulta vocabulario/kanji/noticias y publica cuando
+// el texto es válido (ver src/daily-text.ts).
+app.use("/api", createDailyTextRoutes({ db, chat: callLLMWithTools }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -2123,6 +1857,10 @@ const server = app.listen(PORT, HOST, () => {
 // La generación de lecciones puede tardar varios minutos (OCR + LLM).
 // El timeout por defecto de Node (5 min) corta la petición antes de terminar.
 server.requestTimeout = 15 * 60 * 1000;
+
+// Generador diario de textos: agente con herramientas que usa el LLM ya
+// configurado (llama.cpp > Ollama > zAI), nivel DAILY_TEXT_JLPT_LEVEL (N4).
+startDailyTextScheduler({ db, chat: callLLMWithTools });
 
 // Cierre ordenado (SIGTERM de Docker en stop/redeploy, Ctrl+C en local):
 // deja de aceptar peticiones, espera a las activas y cierra el pool de MySQL.
