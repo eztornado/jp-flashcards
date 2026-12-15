@@ -63,6 +63,8 @@ services:
       - JWT_SECRET=${JWT_SECRET:-}
       - ZAI_API_KEY=${ZAI_API_KEY:-}
       - ZAI_MODEL=${ZAI_MODEL:-}
+      - ZAI_BASE_URL=${ZAI_BASE_URL:-}
+      - LLM_PROVIDER=${LLM_PROVIDER:-}
       # Texto diario automático (agente con herramientas; ver .env.example)
       - DAILY_TEXT_JLPT_LEVEL=${DAILY_TEXT_JLPT_LEVEL:-N4}
       - DAILY_TEXT_HOUR=${DAILY_TEXT_HOUR:-8}
