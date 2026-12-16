@@ -94,8 +94,9 @@ export type GenerateResult =
 
 // ===== Configuración desde el entorno =====
 
-export const DEFAULT_NEWS_URL =
-  "https://www3.nhk.or.jp/news/easy/news-list.json";
+// NHK cerró el JSON de News Web Easy tras JWT (news-list.json redirige a una
+// API con missing_token); el RSS público de titulares es estable y sin auth.
+export const DEFAULT_NEWS_URL = "https://www3.nhk.or.jp/rss/news/cat0.xml";
 
 /** Parsea un nivel JLPT ("n4", "N4"...). Devuelve null si es inválido. */
 export function parseJlptLevel(raw: string | undefined | null): JlptLevel | null {
@@ -194,12 +195,50 @@ export function extractJson(raw: string): unknown {
 }
 
 /** Quita etiquetas (ruby/rt) y espacios de un titular. */
+const XML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+};
+
+/** Decodifica las entidades XML básicas y numéricas de un titular. */
+/**
+ * Convierte un code point numérico en su carácter, descartando los inválidos
+ * en XML: fuera del rango Unicode (p. ej. &#99999999;), surrogates sueltos
+ * (&#xD800;) y NUL (&#0;). String.fromCodePoint lanzaría RangeError con los
+ * primeros y abortaría el parseo del feed entero; devolver "" los ignora
+ * (misma estrategia que decodeEntities en lesson-content.ts).
+ */
+function safeFromCodePoint(code: number): string {
+  return Number.isInteger(code) &&
+    code >= 0x1 &&
+    code <= 0x10ffff &&
+    !(code >= 0xd800 && code <= 0xdfff)
+    ? String.fromCodePoint(code)
+    : "";
+}
+
+export function decodeXmlEntities(s: string): string {
+  return String(s ?? "")
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) =>
+      safeFromCodePoint(parseInt(hex, 16)),
+    )
+    .replace(/&#(\d+);/g, (_m, dec: string) => safeFromCodePoint(parseInt(dec, 10)))
+    .replace(/&(amp|lt|gt|quot|apos);/g, (_m, name: string) => XML_ENTITIES[name]);
+}
+
 export function cleanNewsTitle(raw: string): string {
-  return String(raw ?? "")
-    .replace(/<rt>[\s\S]*?<\/rt>/gi, "")
-    .replace(/<[^>]+>/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  // La decodificación va AL FINAL: un titular con "&lt;algo&gt;" no debe
+  // perderse al quitar etiquetas.
+  return decodeXmlEntities(
+    String(raw ?? "")
+      .replace(/<rt>[\s\S]*?<\/rt>/gi, "")
+      .replace(/<[^>]+>/g, "")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
 }
 
 /**
@@ -234,6 +273,73 @@ export function parseNewsTitles(data: unknown, max = 5): NewsItem[] {
   return out.slice(0, max);
 }
 
+/** Extrae el contenido de la primera etiqueta <tag> del segmento. */
+function extractTag(xml: string, tag: string): string {
+  const m = xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i"));
+  return m ? m[1].trim() : "";
+}
+
+/**
+ * Sustituye el contenido de los bloques CDATA por su equivalente escapado
+ * (& < >), igual que haría un parser XML al tratarlo como texto. Así el
+ * split de parseRssTitles no ve etiquetas falsas dentro de CDATA (p. ej.
+ * <description><![CDATA[<item>...]]></description>). La decodificación de
+ * entidades al extraer el titular (cleanNewsTitle) restaura el texto.
+ */
+function maskCdata(xml: string): string {
+  return xml.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_m, content: string) =>
+    content.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+  );
+}
+
+/**
+ * Parsea un feed RSS 2.0/Atom mínimo: titular y enlace de cada item.
+ *
+ * Trocea por etiquetas de apertura en vez de emparejar cierres: tolera items
+ * autocerrados (<item/>), feeds truncados (último item sin </item>) y varios
+ * <channel>. Un segmento sin <title> se descarta (p. ej. <item/>).
+ */
+export function parseRssTitles(xml: string, max = 5): NewsItem[] {
+  const out: NewsItem[] = [];
+  // (?=[\s/>]) evita falsos positivos tipo <itemizedlist>; el cierre </item>
+  // no cuadra porque tras "<" viene "/".
+  const parts = maskCdata(String(xml ?? "")).split(/<(?:item|entry)(?=[\s/>])/gi);
+  for (let i = 1; i < parts.length && out.length < max; i++) {
+    const title = cleanNewsTitle(extractTag(parts[i], "title"));
+    if (!title) continue;
+    const link = cleanNewsTitle(extractTag(parts[i], "link"));
+    out.push({ title, url: link || undefined });
+  }
+  return out;
+}
+
+/**
+ * Elige el parser según el formato de la respuesta: XML (RSS/Atom) o JSON.
+ *
+ * axios devuelve string para XML y objeto para JSON; la detección busca las
+ * etiquetas del feed EN EL CONTENIDO (no solo al principio), así que tolera
+ * comentarios, <!DOCTYPE> o BOM antes del <rss>. Un JSON que llegue como
+ * string (content-type no JSON) se parsea antes de recorrerlo.
+ */
+export function parseNewsResponse(data: unknown, max = 5): NewsItem[] {
+  if (typeof data === "string" && /<(rss|feed|channel|item)[\s/>]/i.test(data)) {
+    const items = parseRssTitles(data, max);
+    if (items.length) return items;
+  }
+  if (typeof data === "string") {
+    const trimmed = data.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return parseNewsTitles(JSON.parse(trimmed), max);
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+  return parseNewsTitles(data, max);
+}
+
 /** Descarga los titulares del día. Nunca lanza: devuelve [] si falla. */
 export async function fetchNewsTitles(
   url: string,
@@ -246,10 +352,10 @@ export async function fetchNewsTitles(
       headers: {
         "User-Agent":
           "Mozilla/5.0 (compatible; jp-flashcards-daily-text/1.0)",
-        Accept: "application/json",
+        Accept: "application/json, application/rss+xml, application/xml, text/xml, */*",
       },
     });
-    const titles = parseNewsTitles(response.data, max);
+    const titles = parseNewsResponse(response.data, max);
     if (!titles.length) {
       console.warn(`[daily-text] La fuente de noticias no devolvió titulares: ${url}`);
     }
@@ -487,7 +593,7 @@ export const DAILY_TEXT_TOOLS: LlmToolDef[] = [
     function: {
       name: "consultar_noticias",
       description:
-        "Devuelve los titulares de hoy de NHK News Web Easy (noticias japonesas en lenguaje sencillo). Úsala para elegir el tema del día.",
+        "Devuelve los titulares de hoy de NHK (noticias japonesas). Úsala para elegir el tema del día; si la lista viene vacía, elige tú un tema de actualidad o cotidiano.",
       parameters: {
         type: "object",
         properties: {
@@ -841,6 +947,9 @@ export async function runDailyTextAgent(
 
     if (!response.toolCalls.length) {
       // El modelo no llamó a ninguna herramienta: ¿trajo el JSON final?
+      console.log(
+        `[daily-text] Paso ${step}/${opts.cfg.maxSteps}: respuesta sin tool calls (${lastContent.length} chars)`,
+      );
       const direct = await tryDirectPublish(ctx, lastContent);
       if (direct.publicado) {
         console.log(`[daily-text] Publicado por fallback JSON directo (paso ${step})`);
@@ -857,6 +966,9 @@ export async function runDailyTextAgent(
 
     // Eco del assistant con sus tool_calls (necesario para correlacionar
     // las respuestas role:"tool" en los proveedores OpenAI-compatibles).
+    console.log(
+      `[daily-text] Paso ${step}/${opts.cfg.maxSteps}: tools=${response.toolCalls.map((c) => c.name).join(", ")}`,
+    );
     messages.push({
       role: "assistant",
       content: lastContent,

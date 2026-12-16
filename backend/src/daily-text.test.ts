@@ -10,6 +10,7 @@ import {
   buildKanjiQuery,
   buildVocabQuery,
   cleanNewsTitle,
+  decodeXmlEntities,
   clampInt,
   countJapaneseChars,
   createDailyTextTools,
@@ -18,7 +19,9 @@ import {
   generateDailyText,
   isDailyTextRunning,
   parseJlptLevel,
+  parseNewsResponse,
   parseNewsTitles,
+  parseRssTitles,
   randomOffsetFor,
   readDailyTextConfig,
   runDailyTextAgent,
@@ -251,6 +254,129 @@ test("parseNewsTitles respeta el máximo y devuelve [] con datos vacíos", () =>
   assert.deepEqual(parseNewsTitles(null, 5), []);
   const many = Array.from({ length: 10 }, (_, i) => ({ title: `t${i}` }));
   assert.equal(parseNewsTitles(many, 3).length, 3);
+});
+
+// ===== parseRssTitles / parseNewsResponse =====
+
+const RSS_SAMPLE = `<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0">
+<channel>
+<title>NHKニュース</title>
+<item>
+  <title><![CDATA[台風9号、九州に接近]]></title>
+  <link>https://www3.nhk.or.jp/news/html/20261216/k1001.html</link>
+  <pubDate>Tue, 15 Dec 2026 23:00:00 +0900</pubDate>
+</item>
+<item>
+  <title>冬の雪、東日本で降雪</title>
+  <link>https://www3.nhk.or.jp/news/html/20261216/k1002.html</link>
+</item>
+<item><title></title><link>https://x.example</link></item>
+</channel>
+</rss>`;
+
+test("parseRssTitles extrae titulares y enlaces del RSS de NHK", () => {
+  const titles = parseRssTitles(RSS_SAMPLE, 5);
+  assert.equal(titles.length, 2); // el item sin titular se descarta
+  assert.equal(titles[0].title, "台風9号、九州に接近");
+  assert.equal(titles[0].url, "https://www3.nhk.or.jp/news/html/20261216/k1001.html");
+  assert.equal(titles[1].title, "冬の雪、東日本で降雪");
+});
+
+test("parseRssTitles respeta el máximo y devuelve [] sin items", () => {
+  assert.equal(parseRssTitles(RSS_SAMPLE, 1).length, 1);
+  assert.deepEqual(parseRssTitles("<rss><channel/></rss>", 5), []);
+  assert.deepEqual(parseRssTitles("", 5), []);
+});
+
+test("parseRssTitles tolera comentario/DOCTYPE inicial, items autocerrados y feeds truncados", () => {
+  const messy = `<!-- generado por el servidor -->
+<!DOCTYPE rss>
+<?xml version="1.0"?>
+<rss version="2.0"><channel>
+<item><title>primera</title></item>
+<item/>
+<item><title>segunda</title></item>
+<item><title>tercera truncada</tit`;
+  const titles = parseRssTitles(messy, 5);
+  // el truncado no tiene <title> completo y se descarta, pero no rompe antes
+  assert.deepEqual(titles.map((t) => t.title), ["primera", "segunda"]);
+
+  // el autocerrado sin contenido no aporta titulares pero tampoco rompe
+  const selfClosed = parseRssTitles('<rss><item/></rss>', 5);
+  assert.deepEqual(selfClosed, []);
+});
+
+test("parseRssTitles ignora <item> dentro de CDATA de la descripción", () => {
+  const withCdata = `<rss><channel>
+<item><title>real</title><description><![CDATA[HTML: <item><title>falsa</title></item> y más texto]]></description></item>
+<item><title>segunda real</title></item>
+</channel></rss>`;
+  const titles = parseRssTitles(withCdata, 5);
+  assert.deepEqual(
+    titles.map((t) => t.title),
+    ["real", "segunda real"],
+  );
+});
+
+test("parseRssTitles decodifica entidades y respeta CDATA en titulares", () => {
+  const xml = `<rss>
+<item><title><![CDATA[会見「A & B」の話]]></title></item>
+<item><title>Relación &amp; resultado &lt;esperado&gt;</title></item>
+</rss>`;
+  const titles = parseRssTitles(xml, 5);
+  assert.equal(titles[0].title, "会見「A & B」の話");
+  assert.equal(titles[1].title, "Relación & resultado <esperado>");
+});
+
+test("cleanNewsTitle decodifica entidades numéricas y nominales", () => {
+  assert.equal(cleanNewsTitle("Precio &#8364;5 &amp; envío"), "Precio €5 & envío");
+  assert.equal(cleanNewsTitle("comillas &quot;x&quot;"), 'comillas "x"');
+});
+
+test("decodeXmlEntities descarta entidades numéricas inválidas sin lanzar", () => {
+  // fuera de rango Unicode, surrogates sueltos y NUL: "" en vez de RangeError
+  assert.equal(decodeXmlEntities("&#99999999;"), "");
+  assert.equal(decodeXmlEntities("&#xD800;"), "");
+  assert.equal(decodeXmlEntities("&#0;"), "");
+  assert.equal(decodeXmlEntities("&#99999999999999999999;"), "");
+  // los válidos siguen funcionando, incluidos puntos fuera del BMP
+  assert.equal(decodeXmlEntities("&#8364;&#x41;"), "€A");
+  assert.equal(decodeXmlEntities("&#x1F600;"), "😀");
+  // a través de cleanNewsTitle: el titular se limpia sin abortar el parseo
+  // (la decodificación es el último paso, por eso quedan los dos espacios)
+  assert.equal(cleanNewsTitle("a &#xD800; b"), "a  b");
+});
+
+test("parseNewsResponse detecta XML aunque no empiece por <?xml/<rss", () => {
+  const withComments = "<!-- banner -->\n<!DOCTYPE rss>\n" + RSS_SAMPLE;
+  const titles = parseNewsResponse(withComments, 5);
+  assert.equal(titles[0].title, "台風9号、九州に接近");
+
+  // feed que abre directamente por <channel>
+  const channelFirst = '<channel><item><title>directo</title></item></channel>';
+  assert.equal(parseNewsResponse(channelFirst, 5)[0].title, "directo");
+});
+
+test("parseNewsResponse parsea JSON que llega como string", () => {
+  const asString = JSON.stringify({ "2026-12-16": [{ news_id: "a", title: "新年" }] });
+  const titles = parseNewsResponse(asString, 5);
+  assert.equal(titles[0].title, "新年");
+
+  // string sin XML ni JSON válido → []
+  assert.deepEqual(parseNewsResponse("texto cualquiera", 5), []);
+});
+
+test("parseNewsResponse elige parser XML o JSON según el contenido", () => {
+  const rss = parseNewsResponse(RSS_SAMPLE, 5);
+  assert.equal(rss[0].title, "台風9号、九州に接近");
+
+  const json = parseNewsResponse({ "2026-12-16": [{ news_id: "a", title: "新年" }] }, 5);
+  assert.equal(json[0].title, "新年");
+
+  // con BOM/prolog antes del <rss también detecta XML
+  const withProlog = parseNewsResponse("\ufeff<?xml version=\"1.0\"?>" + RSS_SAMPLE, 1);
+  assert.equal(withProlog.length, 1);
 });
 
 // ===== countJapaneseChars / dateLabel =====
