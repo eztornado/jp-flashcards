@@ -210,7 +210,8 @@ LLM_TIMEOUT_MS=600000      # opcional: timeout del modelo (10 min)
 
 # - Texto diario automático (sección Textos)
 DAILY_TEXT_JLPT_LEVEL=N4   # nivel JLPT de los textos (N5..N1)
-DAILY_TEXT_HOUR=8          # hora local a la que se genera (0-23)
+DAILY_TEXT_HOUR=8          # hora LOCAL del backend (TZ del contenedor; por
+                           # defecto Europe/Madrid en los compose)
 DAILY_TEXT_TARGET_CHARS=500 # objetivo de caracteres japoneses
 DAILY_TEXT_SPEAKERS=3      # interlocutores del diálogo (2-5)
 # DAILY_TEXT_MAX_STEPS=12  # tope de pasos del agente (consultar→validar→publicar)
