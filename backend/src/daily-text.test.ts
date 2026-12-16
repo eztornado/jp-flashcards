@@ -306,6 +306,33 @@ test("parseRssTitles tolera comentario/DOCTYPE inicial, items autocerrados y fee
   assert.deepEqual(selfClosed, []);
 });
 
+test("parseRssTitles ignora <item> dentro de CDATA de la descripción", () => {
+  const withCdata = `<rss><channel>
+<item><title>real</title><description><![CDATA[HTML: <item><title>falsa</title></item> y más texto]]></description></item>
+<item><title>segunda real</title></item>
+</channel></rss>`;
+  const titles = parseRssTitles(withCdata, 5);
+  assert.deepEqual(
+    titles.map((t) => t.title),
+    ["real", "segunda real"],
+  );
+});
+
+test("parseRssTitles decodifica entidades y respeta CDATA en titulares", () => {
+  const xml = `<rss>
+<item><title><![CDATA[会見「A & B」の話]]></title></item>
+<item><title>Relación &amp; resultado &lt;esperado&gt;</title></item>
+</rss>`;
+  const titles = parseRssTitles(xml, 5);
+  assert.equal(titles[0].title, "会見「A & B」の話");
+  assert.equal(titles[1].title, "Relación & resultado <esperado>");
+});
+
+test("cleanNewsTitle decodifica entidades numéricas y nominales", () => {
+  assert.equal(cleanNewsTitle("Precio &#8364;5 &amp; envío"), "Precio €5 & envío");
+  assert.equal(cleanNewsTitle("comillas &quot;x&quot;"), 'comillas "x"');
+});
+
 test("parseNewsResponse detecta XML aunque no empiece por <?xml/<rss", () => {
   const withComments = "<!-- banner -->\n<!DOCTYPE rss>\n" + RSS_SAMPLE;
   const titles = parseNewsResponse(withComments, 5);

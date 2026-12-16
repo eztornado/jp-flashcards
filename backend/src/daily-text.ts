@@ -195,12 +195,38 @@ export function extractJson(raw: string): unknown {
 }
 
 /** Quita etiquetas (ruby/rt) y espacios de un titular. */
+const XML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+};
+
+/** Decodifica las entidades XML básicas y numéricas de un titular. */
+export function decodeXmlEntities(s: string): string {
+  return String(s ?? "")
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&(amp|lt|gt|quot|apos);/g, (_m, name: string) => XML_ENTITIES[name]);
+}
+
 export function cleanNewsTitle(raw: string): string {
-  return String(raw ?? "")
-    .replace(/<rt>[\s\S]*?<\/rt>/gi, "")
-    .replace(/<[^>]+>/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  // La decodificación va AL FINAL: un titular con "&lt;algo&gt;" no debe
+  // perderse al quitar etiquetas.
+  return decodeXmlEntities(
+    String(raw ?? "")
+      .replace(/<rt>[\s\S]*?<\/rt>/gi, "")
+      .replace(/<[^>]+>/g, "")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
 }
 
 /**
@@ -235,12 +261,23 @@ export function parseNewsTitles(data: unknown, max = 5): NewsItem[] {
   return out.slice(0, max);
 }
 
-/** Extrae el contenido de la primera etiqueta <tag> (tolera CDATA). */
+/** Extrae el contenido de la primera etiqueta <tag> del segmento. */
 function extractTag(xml: string, tag: string): string {
   const m = xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i"));
-  if (!m) return "";
-  const cdata = m[1].match(/<!\[CDATA\[([\s\S]*?)\]\]>/);
-  return (cdata ? cdata[1] : m[1]).trim();
+  return m ? m[1].trim() : "";
+}
+
+/**
+ * Sustituye el contenido de los bloques CDATA por su equivalente escapado
+ * (& < >), igual que haría un parser XML al tratarlo como texto. Así el
+ * split de parseRssTitles no ve etiquetas falsas dentro de CDATA (p. ej.
+ * <description><![CDATA[<item>...]]></description>). La decodificación de
+ * entidades al extraer el titular (cleanNewsTitle) restaura el texto.
+ */
+function maskCdata(xml: string): string {
+  return xml.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_m, content: string) =>
+    content.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+  );
 }
 
 /**
@@ -254,7 +291,7 @@ export function parseRssTitles(xml: string, max = 5): NewsItem[] {
   const out: NewsItem[] = [];
   // (?=[\s/>]) evita falsos positivos tipo <itemizedlist>; el cierre </item>
   // no cuadra porque tras "<" viene "/".
-  const parts = String(xml ?? "").split(/<(?:item|entry)(?=[\s/>])/gi);
+  const parts = maskCdata(String(xml ?? "")).split(/<(?:item|entry)(?=[\s/>])/gi);
   for (let i = 1; i < parts.length && out.length < max; i++) {
     const title = cleanNewsTitle(extractTag(parts[i], "title"));
     if (!title) continue;
