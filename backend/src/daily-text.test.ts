@@ -10,6 +10,7 @@ import {
   buildKanjiQuery,
   buildVocabQuery,
   cleanNewsTitle,
+  decodeXmlEntities,
   clampInt,
   countJapaneseChars,
   createDailyTextTools,
@@ -331,6 +332,20 @@ test("parseRssTitles decodifica entidades y respeta CDATA en titulares", () => {
 test("cleanNewsTitle decodifica entidades numéricas y nominales", () => {
   assert.equal(cleanNewsTitle("Precio &#8364;5 &amp; envío"), "Precio €5 & envío");
   assert.equal(cleanNewsTitle("comillas &quot;x&quot;"), 'comillas "x"');
+});
+
+test("decodeXmlEntities descarta entidades numéricas inválidas sin lanzar", () => {
+  // fuera de rango Unicode, surrogates sueltos y NUL: "" en vez de RangeError
+  assert.equal(decodeXmlEntities("&#99999999;"), "");
+  assert.equal(decodeXmlEntities("&#xD800;"), "");
+  assert.equal(decodeXmlEntities("&#0;"), "");
+  assert.equal(decodeXmlEntities("&#99999999999999999999;"), "");
+  // los válidos siguen funcionando, incluidos puntos fuera del BMP
+  assert.equal(decodeXmlEntities("&#8364;&#x41;"), "€A");
+  assert.equal(decodeXmlEntities("&#x1F600;"), "😀");
+  // a través de cleanNewsTitle: el titular se limpia sin abortar el parseo
+  // (la decodificación es el último paso, por eso quedan los dos espacios)
+  assert.equal(cleanNewsTitle("a &#xD800; b"), "a  b");
 });
 
 test("parseNewsResponse detecta XML aunque no empiece por <?xml/<rss", () => {

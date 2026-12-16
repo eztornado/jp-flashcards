@@ -204,16 +204,28 @@ const XML_ENTITIES: Record<string, string> = {
 };
 
 /** Decodifica las entidades XML básicas y numéricas de un titular. */
+/**
+ * Convierte un code point numérico en su carácter, descartando los inválidos
+ * en XML: fuera del rango Unicode (p. ej. &#99999999;), surrogates sueltos
+ * (&#xD800;) y NUL (&#0;). String.fromCodePoint lanzaría RangeError con los
+ * primeros y abortaría el parseo del feed entero; devolver "" los ignora
+ * (misma estrategia que decodeEntities en lesson-content.ts).
+ */
+function safeFromCodePoint(code: number): string {
+  return Number.isInteger(code) &&
+    code >= 0x1 &&
+    code <= 0x10ffff &&
+    !(code >= 0xd800 && code <= 0xdfff)
+    ? String.fromCodePoint(code)
+    : "";
+}
+
 export function decodeXmlEntities(s: string): string {
   return String(s ?? "")
-    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
-      const code = parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
-    })
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const code = parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
-    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) =>
+      safeFromCodePoint(parseInt(hex, 16)),
+    )
+    .replace(/&#(\d+);/g, (_m, dec: string) => safeFromCodePoint(parseInt(dec, 10)))
     .replace(/&(amp|lt|gt|quot|apos);/g, (_m, name: string) => XML_ENTITIES[name]);
 }
 
