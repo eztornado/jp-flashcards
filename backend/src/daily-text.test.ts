@@ -288,6 +288,43 @@ test("parseRssTitles respeta el máximo y devuelve [] sin items", () => {
   assert.deepEqual(parseRssTitles("", 5), []);
 });
 
+test("parseRssTitles tolera comentario/DOCTYPE inicial, items autocerrados y feeds truncados", () => {
+  const messy = `<!-- generado por el servidor -->
+<!DOCTYPE rss>
+<?xml version="1.0"?>
+<rss version="2.0"><channel>
+<item><title>primera</title></item>
+<item/>
+<item><title>segunda</title></item>
+<item><title>tercera truncada</tit`;
+  const titles = parseRssTitles(messy, 5);
+  // el truncado no tiene <title> completo y se descarta, pero no rompe antes
+  assert.deepEqual(titles.map((t) => t.title), ["primera", "segunda"]);
+
+  // el autocerrado sin contenido no aporta titulares pero tampoco rompe
+  const selfClosed = parseRssTitles('<rss><item/></rss>', 5);
+  assert.deepEqual(selfClosed, []);
+});
+
+test("parseNewsResponse detecta XML aunque no empiece por <?xml/<rss", () => {
+  const withComments = "<!-- banner -->\n<!DOCTYPE rss>\n" + RSS_SAMPLE;
+  const titles = parseNewsResponse(withComments, 5);
+  assert.equal(titles[0].title, "台風9号、九州に接近");
+
+  // feed que abre directamente por <channel>
+  const channelFirst = '<channel><item><title>directo</title></item></channel>';
+  assert.equal(parseNewsResponse(channelFirst, 5)[0].title, "directo");
+});
+
+test("parseNewsResponse parsea JSON que llega como string", () => {
+  const asString = JSON.stringify({ "2026-12-16": [{ news_id: "a", title: "新年" }] });
+  const titles = parseNewsResponse(asString, 5);
+  assert.equal(titles[0].title, "新年");
+
+  // string sin XML ni JSON válido → []
+  assert.deepEqual(parseNewsResponse("texto cualquiera", 5), []);
+});
+
 test("parseNewsResponse elige parser XML o JSON según el contenido", () => {
   const rss = parseNewsResponse(RSS_SAMPLE, 5);
   assert.equal(rss[0].title, "台風9号、九州に接近");

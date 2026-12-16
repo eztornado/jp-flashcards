@@ -245,18 +245,20 @@ function extractTag(xml: string, tag: string): string {
 
 /**
  * Parsea un feed RSS 2.0/Atom mínimo: titular y enlace de cada item.
- * Los feeds japoneses de NHK no usan ruby, pero cleanNewsTitle cubre el caso.
+ *
+ * Trocea por etiquetas de apertura en vez de emparejar cierres: tolera items
+ * autocerrados (<item/>), feeds truncados (último item sin </item>) y varios
+ * <channel>. Un segmento sin <title> se descarta (p. ej. <item/>).
  */
 export function parseRssTitles(xml: string, max = 5): NewsItem[] {
   const out: NewsItem[] = [];
-  const items = String(xml ?? "").match(
-    /<(?:item|entry)[\s\S]*?<\/(?:item|entry)>/gi,
-  );
-  for (const item of items ?? []) {
-    if (out.length >= max) break;
-    const title = cleanNewsTitle(extractTag(item, "title"));
+  // (?=[\s/>]) evita falsos positivos tipo <itemizedlist>; el cierre </item>
+  // no cuadra porque tras "<" viene "/".
+  const parts = String(xml ?? "").split(/<(?:item|entry)(?=[\s/>])/gi);
+  for (let i = 1; i < parts.length && out.length < max; i++) {
+    const title = cleanNewsTitle(extractTag(parts[i], "title"));
     if (!title) continue;
-    const link = cleanNewsTitle(extractTag(item, "link"));
+    const link = cleanNewsTitle(extractTag(parts[i], "link"));
     out.push({ title, url: link || undefined });
   }
   return out;
@@ -264,12 +266,27 @@ export function parseRssTitles(xml: string, max = 5): NewsItem[] {
 
 /**
  * Elige el parser según el formato de la respuesta: XML (RSS/Atom) o JSON.
- * axios devuelve string para XML y objeto para JSON, pero la detección por
- * contenido evita depender de los content-types del servidor.
+ *
+ * axios devuelve string para XML y objeto para JSON; la detección busca las
+ * etiquetas del feed EN EL CONTENIDO (no solo al principio), así que tolera
+ * comentarios, <!DOCTYPE> o BOM antes del <rss>. Un JSON que llegue como
+ * string (content-type no JSON) se parsea antes de recorrerlo.
  */
 export function parseNewsResponse(data: unknown, max = 5): NewsItem[] {
-  if (typeof data === "string" && /^\s*(<\?xml|<rss|<feed)/i.test(data)) {
-    return parseRssTitles(data, max);
+  if (typeof data === "string" && /<(rss|feed|channel|item)[\s/>]/i.test(data)) {
+    const items = parseRssTitles(data, max);
+    if (items.length) return items;
+  }
+  if (typeof data === "string") {
+    const trimmed = data.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return parseNewsTitles(JSON.parse(trimmed), max);
+      } catch {
+        return [];
+      }
+    }
+    return [];
   }
   return parseNewsTitles(data, max);
 }
