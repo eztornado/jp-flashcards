@@ -18,7 +18,9 @@ import {
   generateDailyText,
   isDailyTextRunning,
   parseJlptLevel,
+  parseNewsResponse,
   parseNewsTitles,
+  parseRssTitles,
   randomOffsetFor,
   readDailyTextConfig,
   runDailyTextAgent,
@@ -251,6 +253,51 @@ test("parseNewsTitles respeta el máximo y devuelve [] con datos vacíos", () =>
   assert.deepEqual(parseNewsTitles(null, 5), []);
   const many = Array.from({ length: 10 }, (_, i) => ({ title: `t${i}` }));
   assert.equal(parseNewsTitles(many, 3).length, 3);
+});
+
+// ===== parseRssTitles / parseNewsResponse =====
+
+const RSS_SAMPLE = `<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0">
+<channel>
+<title>NHKニュース</title>
+<item>
+  <title><![CDATA[台風9号、九州に接近]]></title>
+  <link>https://www3.nhk.or.jp/news/html/20261216/k1001.html</link>
+  <pubDate>Tue, 15 Dec 2026 23:00:00 +0900</pubDate>
+</item>
+<item>
+  <title>冬の雪、東日本で降雪</title>
+  <link>https://www3.nhk.or.jp/news/html/20261216/k1002.html</link>
+</item>
+<item><title></title><link>https://x.example</link></item>
+</channel>
+</rss>`;
+
+test("parseRssTitles extrae titulares y enlaces del RSS de NHK", () => {
+  const titles = parseRssTitles(RSS_SAMPLE, 5);
+  assert.equal(titles.length, 2); // el item sin titular se descarta
+  assert.equal(titles[0].title, "台風9号、九州に接近");
+  assert.equal(titles[0].url, "https://www3.nhk.or.jp/news/html/20261216/k1001.html");
+  assert.equal(titles[1].title, "冬の雪、東日本で降雪");
+});
+
+test("parseRssTitles respeta el máximo y devuelve [] sin items", () => {
+  assert.equal(parseRssTitles(RSS_SAMPLE, 1).length, 1);
+  assert.deepEqual(parseRssTitles("<rss><channel/></rss>", 5), []);
+  assert.deepEqual(parseRssTitles("", 5), []);
+});
+
+test("parseNewsResponse elige parser XML o JSON según el contenido", () => {
+  const rss = parseNewsResponse(RSS_SAMPLE, 5);
+  assert.equal(rss[0].title, "台風9号、九州に接近");
+
+  const json = parseNewsResponse({ "2026-12-16": [{ news_id: "a", title: "新年" }] }, 5);
+  assert.equal(json[0].title, "新年");
+
+  // con BOM/prolog antes del <rss también detecta XML
+  const withProlog = parseNewsResponse("\ufeff<?xml version=\"1.0\"?>" + RSS_SAMPLE, 1);
+  assert.equal(withProlog.length, 1);
 });
 
 // ===== countJapaneseChars / dateLabel =====

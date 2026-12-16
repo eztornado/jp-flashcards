@@ -274,7 +274,7 @@ jp-flashcards/
 
 ### 🗞️ Texto diario automático (agente con herramientas)
 - Cada día un agente LLM (llama.cpp > Ollama > zAI) crea un diálogo nuevo para la sección Textos
-- El agente usa function calling sobre el modelo de datos real: `consultar_noticias` (NHK News Web Easy), `buscar_vocabulario` (`words`), `buscar_kanji` (`kanji`) y `textos_recientes` (no repetir temas)
+- El agente usa function calling sobre el modelo de datos real: `consultar_noticias` (RSS de NHK), `buscar_vocabulario` (`words`), `buscar_kanji` (`kanji`) y `textos_recientes` (no repetir temas)
 - Itera consultar → redactar → `validar_texto` → corregir hasta que el borrador es válido, y lo guarda con `publicar_texto` (tope de pasos configurable)
 - Nivel JLPT configurable con `DAILY_TEXT_JLPT_LEVEL` (por defecto N4), ~500 caracteres recomendados (sin límite estricto)
 - Deduplicación por día (prefijo de título `Diario`); también lanzable con `POST /api/texts/generate-daily` (ADMIN)

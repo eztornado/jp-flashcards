@@ -94,8 +94,9 @@ export type GenerateResult =
 
 // ===== Configuración desde el entorno =====
 
-export const DEFAULT_NEWS_URL =
-  "https://www3.nhk.or.jp/news/easy/news-list.json";
+// NHK cerró el JSON de News Web Easy tras JWT (news-list.json redirige a una
+// API con missing_token); el RSS público de titulares es estable y sin auth.
+export const DEFAULT_NEWS_URL = "https://www3.nhk.or.jp/rss/news/cat0.xml";
 
 /** Parsea un nivel JLPT ("n4", "N4"...). Devuelve null si es inválido. */
 export function parseJlptLevel(raw: string | undefined | null): JlptLevel | null {
@@ -234,6 +235,45 @@ export function parseNewsTitles(data: unknown, max = 5): NewsItem[] {
   return out.slice(0, max);
 }
 
+/** Extrae el contenido de la primera etiqueta <tag> (tolera CDATA). */
+function extractTag(xml: string, tag: string): string {
+  const m = xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i"));
+  if (!m) return "";
+  const cdata = m[1].match(/<!\[CDATA\[([\s\S]*?)\]\]>/);
+  return (cdata ? cdata[1] : m[1]).trim();
+}
+
+/**
+ * Parsea un feed RSS 2.0/Atom mínimo: titular y enlace de cada item.
+ * Los feeds japoneses de NHK no usan ruby, pero cleanNewsTitle cubre el caso.
+ */
+export function parseRssTitles(xml: string, max = 5): NewsItem[] {
+  const out: NewsItem[] = [];
+  const items = String(xml ?? "").match(
+    /<(?:item|entry)[\s\S]*?<\/(?:item|entry)>/gi,
+  );
+  for (const item of items ?? []) {
+    if (out.length >= max) break;
+    const title = cleanNewsTitle(extractTag(item, "title"));
+    if (!title) continue;
+    const link = cleanNewsTitle(extractTag(item, "link"));
+    out.push({ title, url: link || undefined });
+  }
+  return out;
+}
+
+/**
+ * Elige el parser según el formato de la respuesta: XML (RSS/Atom) o JSON.
+ * axios devuelve string para XML y objeto para JSON, pero la detección por
+ * contenido evita depender de los content-types del servidor.
+ */
+export function parseNewsResponse(data: unknown, max = 5): NewsItem[] {
+  if (typeof data === "string" && /^\s*(<\?xml|<rss|<feed)/i.test(data)) {
+    return parseRssTitles(data, max);
+  }
+  return parseNewsTitles(data, max);
+}
+
 /** Descarga los titulares del día. Nunca lanza: devuelve [] si falla. */
 export async function fetchNewsTitles(
   url: string,
@@ -246,10 +286,10 @@ export async function fetchNewsTitles(
       headers: {
         "User-Agent":
           "Mozilla/5.0 (compatible; jp-flashcards-daily-text/1.0)",
-        Accept: "application/json",
+        Accept: "application/json, application/rss+xml, application/xml, text/xml, */*",
       },
     });
-    const titles = parseNewsTitles(response.data, max);
+    const titles = parseNewsResponse(response.data, max);
     if (!titles.length) {
       console.warn(`[daily-text] La fuente de noticias no devolvió titulares: ${url}`);
     }
@@ -487,7 +527,7 @@ export const DAILY_TEXT_TOOLS: LlmToolDef[] = [
     function: {
       name: "consultar_noticias",
       description:
-        "Devuelve los titulares de hoy de NHK News Web Easy (noticias japonesas en lenguaje sencillo). Úsala para elegir el tema del día.",
+        "Devuelve los titulares de hoy de NHK (noticias japonesas). Úsala para elegir el tema del día; si la lista viene vacía, elige tú un tema de actualidad o cotidiano.",
       parameters: {
         type: "object",
         properties: {
@@ -841,6 +881,9 @@ export async function runDailyTextAgent(
 
     if (!response.toolCalls.length) {
       // El modelo no llamó a ninguna herramienta: ¿trajo el JSON final?
+      console.log(
+        `[daily-text] Paso ${step}/${opts.cfg.maxSteps}: respuesta sin tool calls (${lastContent.length} chars)`,
+      );
       const direct = await tryDirectPublish(ctx, lastContent);
       if (direct.publicado) {
         console.log(`[daily-text] Publicado por fallback JSON directo (paso ${step})`);
@@ -857,6 +900,9 @@ export async function runDailyTextAgent(
 
     // Eco del assistant con sus tool_calls (necesario para correlacionar
     // las respuestas role:"tool" en los proveedores OpenAI-compatibles).
+    console.log(
+      `[daily-text] Paso ${step}/${opts.cfg.maxSteps}: tools=${response.toolCalls.map((c) => c.name).join(", ")}`,
+    );
     messages.push({
       role: "assistant",
       content: lastContent,
