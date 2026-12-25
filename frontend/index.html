@@ -4,6 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>JP Flashcards</title>
+    <script>
+      // Aplica el esquema persistido o el del sistema antes de montar React (evita el destello claro)
+      try {
+        var stored = localStorage.getItem("mantine-color-scheme-value");
+        var scheme = stored === "light" || stored === "dark"
+          ? stored
+          : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.setAttribute("data-mantine-color-scheme", scheme);
+        document.documentElement.style.colorScheme = scheme;
+      } catch (e) { /* localStorage no disponible */ }
+    </script>
   </head>
   <body>
     <div id="root"></div>

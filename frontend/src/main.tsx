@@ -120,7 +120,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <AuthProvider>
       <SubscriptionProvider>
-        <MantineProvider defaultColorScheme="light">
+        <MantineProvider defaultColorScheme="auto">
           <Notifications position="top-right" />
           <RouterProvider router={router} />
           <ColorSchemeToggle />
