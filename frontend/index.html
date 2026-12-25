@@ -7,12 +7,12 @@
     <script>
       // Aplica el esquema persistido o el del sistema antes de montar React (evita el destello claro)
       try {
+        // Misma lógica que el ColorSchemeScript oficial de Mantine v7 (defaultColorScheme="auto")
         var stored = localStorage.getItem("mantine-color-scheme-value");
-        var scheme = stored === "light" || stored === "dark"
-          ? stored
-          : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-        document.documentElement.setAttribute("data-mantine-color-scheme", scheme);
-        document.documentElement.style.colorScheme = scheme;
+        var scheme = stored === "light" || stored === "dark" || stored === "auto" ? stored : "auto";
+        var resolved = scheme !== "auto" ? scheme : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.setAttribute("data-mantine-color-scheme", resolved);
+        document.documentElement.style.colorScheme = resolved;
       } catch (e) { /* localStorage no disponible */ }
     </script>
   </head>
